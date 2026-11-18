@@ -1,0 +1,30 @@
+[project]
+name = "mcpserver"
+version = "0.1.0"
+description = "A guarded GitHub MCP server with semantic search and evaluation"
+readme = "README.md"
+authors = [
+    { name = "amancoder6-dev", email = "amancoder6@gmail.com" }
+]
+requires-python = ">=3.10"
+dependencies = [
+    "httpx>=0.27",
+    "python-dotenv>=1.0",
+    "pydantic>=2.7",
+    "mcp[cli]>=1.9",
+    "langgraph>=0.6",
+    "langchain-core>=0.3",
+    "langchain-groq>=0.3",
+    "langchain-mcp-adapters>=0.1",
+    "sentence-transformers>=3.0",
+    "langchain-text-splitters>=0.3",
+    "qdrant-client>=1.12",
+]
+
+[project.scripts]
+mcpserver = "mcpserver:main"
+mcpserver-eval = "mcpserver.eval_benchmark:main"
+
+[build-system]
+requires = ["uv_build>=0.12.10,<0.13.0"]
+build-backend = "uv_build"
