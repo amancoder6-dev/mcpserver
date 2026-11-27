@@ -19,11 +19,15 @@ dependencies = [
     "sentence-transformers>=3.0",
     "langchain-text-splitters>=0.3",
     "qdrant-client>=1.12",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "langchain-openai>=1.7.4",
 ]
 
 [project.scripts]
 mcpserver = "mcpserver:main"
 mcpserver-eval = "mcpserver.eval_benchmark:main"
+mcpserver-web = "mcpserver.web_app:main"
 
 [build-system]
 requires = ["uv_build>=0.12.10,<0.13.0"]

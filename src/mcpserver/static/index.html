@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f7f8fc">
+    <meta name="description" content="A thoughtful, approval-first assistant for your GitHub workspace.">
+    <title>GitHub Assistant</title>
+    <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+    <link rel="stylesheet" href="/static/styles.css?v=5">
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar" aria-label="Workspace navigation">
+        <a class="brand" href="/" aria-label="GitHub Assistant home">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <path d="M7.2 18.6c-2.4-.7-3.8-2.2-3.8-4.5 0-1.6.7-2.8 1.8-3.7-.2-.7-.1-1.7.3-2.5 1.3.1 2.2.7 2.8 1.2a10 10 0 0 1 7.4 0c.6-.5 1.5-1.1 2.8-1.2.4.8.5 1.8.3 2.5 1.1.9 1.8 2.1 1.8 3.7 0 2.3-1.4 3.8-3.8 4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M8.2 20.1v-2.8m7.6 2.8v-2.8M8.2 18h7.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <span class="brand-copy"><strong>octo</strong><span>workspace assistant</span></span>
+        </a>
+
+        <button class="new-chat-button" id="new-chat" type="button">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+          <span>New conversation</span>
+          <span class="shortcut">⌘ K</span>
+        </button>
+
+        <div class="sidebar-section">
+          <p class="section-label">YOUR WORKSPACE</p>
+          <button class="nav-item active" type="button" aria-current="page">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3.3 5.2h13.4M3.3 10h13.4M3.3 14.8h8.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            <span>GitHub assistant</span>
+            <span class="live-dot"></span>
+          </button>
+          <button class="nav-item evaluation-nav-item" id="evaluate-button" type="button">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 16.5h14M5.2 14V9.5m4.8 4.5V4.8m4.8 9.2v-6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="5.2" cy="7.5" r="1.2" fill="currentColor"/><circle cx="14.8" cy="5.8" r="1.2" fill="currentColor"/></svg>
+            <span>Generate evaluation report</span>
+          </button>
+        </div>
+
+        <div class="history-section" aria-label="Conversation history">
+          <div class="history-heading">
+            <p class="section-label">RECENT CHATS</p>
+            <button class="history-clear-button" id="clear-history" type="button" disabled>Clear</button>
+          </div>
+          <div class="history-list" id="history-list"></div>
+          <p class="history-empty" id="history-empty">Your saved conversations will appear here.</p>
+        </div>
+
+        <div class="sidebar-note">
+          <span class="note-icon">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.8 16 5v4.7c0 3.4-2.2 5.8-6 7.5-3.8-1.7-6-4.1-6-7.5V5l6-2.2Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="m7.3 9.8 1.8 1.8 3.7-3.8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          <div>
+            <strong>Your workspace, protected</strong>
+            <p>Changes are always reviewed before they happen.</p>
+          </div>
+        </div>
+
+        <div class="sidebar-footer">
+          <span class="avatar">GH</span>
+          <span class="account-copy"><strong id="github-account-name">GitHub account</strong><span id="github-account-status">Checking connection</span></span>
+          <span class="connected-indicator" id="github-account-indicator" title="GitHub account status"></span>
+        </div>
+      </aside>
+
+      <main class="main-panel">
+        <header class="topbar">
+          <div class="breadcrumbs"><span>Workspace</span><span class="crumb-slash">/</span><strong>Assistant</strong></div>
+          <div class="topbar-right">
+            <button class="model-badge model-settings-button" id="model-settings-button" type="button" title="Configure language model">
+              <span class="model-sparkle">✳</span><span id="model-badge-label">GPT-OSS 120B</span>
+            </button>
+            <button class="evaluation-button" id="evaluation-button-mobile" type="button" aria-label="Generate evaluation report" title="Generate evaluation report">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 16.5h14M5.2 14V9.5m4.8 4.5V4.8m4.8 9.2v-6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="5.2" cy="7.5" r="1.2" fill="currentColor"/><circle cx="14.8" cy="5.8" r="1.2" fill="currentColor"/></svg>
+            </button>
+            <button class="mobile-history-button" id="mobile-history-button" type="button">History</button>
+            <button class="account-button" id="github-account-button" type="button">
+              <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3.2v13.6M3.2 10h13.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              <span id="github-account-button-label">Connect GitHub</span>
+            </button>
+            <span class="topbar-divider"></span>
+            <span class="connection"><span class="connection-dot"></span><span id="connection-label">Connecting</span></span>
+          </div>
+        </header>
+
+        <section class="conversation" id="conversation" aria-live="polite">
+          <div class="welcome" id="welcome">
+            <div class="eyebrow"><span class="eyebrow-line"></span> YOUR GITHUB, IN CONTEXT</div>
+            <h1>Good work starts<br>with <span>good questions.</span></h1>
+            <p class="welcome-copy">Explore your repositories, find the details that matter, and take action—with you always in control.</p>
+
+            <div class="suggestion-grid" id="suggestions">
+              <button class="suggestion-card" data-prompt="Give me an overview of my GitHub repositories and open issues.">
+                <span class="suggestion-icon icon-violet">
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3.5" width="5.5" height="5.5" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="11.5" y="3.5" width="5.5" height="5.5" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="3" y="11" width="5.5" height="5.5" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="11.5" y="11" width="5.5" height="5.5" rx="1.3" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
+                </span>
+                <span class="suggestion-text"><strong>Get the big picture</strong><span>Repositories &amp; open issues</span></span>
+                <span class="suggestion-arrow">↗</span>
+              </button>
+              <button class="suggestion-card" data-prompt="Show me the open bug issues in ">
+                <span class="suggestion-icon icon-amber">
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6.1 4.2h7.8a1.8 1.8 0 0 1 1.8 1.8v10H4.3V6a1.8 1.8 0 0 1 1.8-1.8Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M7 2.8v2.8m6-2.8v2.8M7.2 9h5.6m-5.6 3.4h3.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+                </span>
+                <span class="suggestion-text"><strong>Triage an issue</strong><span>Filter by state or label</span></span>
+                <span class="suggestion-arrow">↗</span>
+              </button>
+              <button class="suggestion-card" data-prompt="Search my repositories for discussions about ">
+                <span class="suggestion-icon icon-blue">
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.7" cy="8.7" r="5.2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="m12.5 12.5 4 4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+                </span>
+                <span class="suggestion-text"><strong>Find a past discussion</strong><span>Search by meaning, not keywords</span></span>
+                <span class="suggestion-arrow">↗</span>
+              </button>
+              <button class="suggestion-card" data-prompt="Help me create an issue">
+                <span class="suggestion-icon icon-green">
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 3.2v13.6M3.2 10h13.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+                </span>
+                <span class="suggestion-text"><strong>Draft an issue</strong><span>Review it before anything changes</span></span>
+                <span class="suggestion-arrow">↗</span>
+              </button>
+              <button class="suggestion-card insights-suggestion" id="insights-button" type="button">
+                <span class="suggestion-icon icon-violet">
+                  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 16.5h14M5.2 14V9.5m4.8 4.5V4.8m4.8 9.2v-6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="5.2" cy="7.5" r="1.2" fill="currentColor"/><circle cx="14.8" cy="5.8" r="1.2" fill="currentColor"/></svg>
+                </span>
+                <span class="suggestion-text"><strong>My activity &amp; feedback</strong><span>See what worked and what didn't</span></span>
+                <span class="suggestion-arrow">↗</span>
+              </button>
+            </div>
+            <div class="welcome-footnote"><span class="sparkle-small">✳</span> Your private repositories stay yours. Ask away.</div>
+          </div>
+
+          <div class="message-list" id="message-list"></div>
+          <div class="approval-anchor" id="approval-anchor"></div>
+          <div class="loading-row hidden" id="loading-row">
+            <span class="assistant-avatar">✳</span>
+            <span class="typing-indicator"><i></i><i></i><i></i></span>
+            <span class="loading-label">Thinking through your request</span>
+          </div>
+        </section>
+
+        <footer class="composer-area">
+          <div class="composer-wrap">
+            <form class="composer" id="composer">
+              <label class="sr-only" for="message-input">Message your GitHub assistant</label>
+              <textarea id="message-input" rows="1" maxlength="20000" placeholder="Ask anything about your GitHub workspace..." required></textarea>
+              <div class="composer-bottom">
+                <div class="composer-hints">
+                  <span class="hint-shield">
+                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8 13 3.6v3.9c0 2.8-1.8 4.8-5 6.3-3.2-1.5-5-3.5-5-6.3V3.6L8 1.8Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>
+                  </span>
+                  <span>Writes always need your approval</span>
+                </div>
+                <div class="composer-actions">
+                  <span class="key-hint">Enter to send</span>
+                  <button class="stop-button hidden" id="stop-button" type="button" aria-label="Stop response">
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="5.5" y="5.5" width="9" height="9" rx="1.5" fill="currentColor"/></svg>
+                    <span>Stop</span>
+                  </button>
+                  <button class="send-button" id="send-button" type="submit" aria-label="Send message" disabled>
+                    <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 15.8V4.2m0 0L5.5 8.7M10 4.2l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                  </button>
+                </div>
+              </div>
+            </form>
+            <p class="composer-disclaimer">AI can make mistakes. Check important details before acting.</p>
+          </div>
+        </footer>
+      </main>
+    </div>
+    <dialog class="account-dialog" id="github-dialog" aria-labelledby="github-dialog-title">
+      <form class="account-dialog-form" id="github-connect-form">
+        <div class="dialog-heading">
+          <div>
+            <p class="dialog-eyebrow">SECURE CONNECTION</p>
+            <h2 id="github-dialog-title">Connect your GitHub account</h2>
+          </div>
+          <button class="dialog-close" id="github-dialog-close" type="button" aria-label="Close">×</button>
+        </div>
+        <p class="dialog-copy">Create a <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">fine-grained personal access token</a> with repository metadata read access and Issues read/write access for the repositories you want to use.</p>
+        <label class="token-label" for="github-token">Personal access token</label>
+        <input id="github-token" name="token" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="512" required>
+        <p class="token-hint">Sent only to this local server and held in memory; it is not saved in your browser or written to disk.</p>
+        <p class="dialog-error hidden" id="github-dialog-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button class="button-secondary" id="github-dialog-cancel" type="button">Cancel</button>
+          <button class="button-approve" id="github-connect-submit" type="submit">Verify &amp; connect</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog class="account-dialog settings-dialog" id="model-dialog" aria-labelledby="model-dialog-title">
+      <form class="account-dialog-form" id="model-form">
+        <div class="dialog-heading">
+          <div>
+            <p class="dialog-eyebrow">YOUR MODEL, YOUR CHOICE</p>
+            <h2 id="model-dialog-title">Language model</h2>
+          </div>
+          <button class="dialog-close" id="model-dialog-close" type="button" aria-label="Close">×</button>
+        </div>
+        <p class="dialog-copy">Use Groq-hosted models or any provider that supports the OpenAI Chat Completions API. Your API key is kept in server memory and never returned to the browser.</p>
+        <label class="token-label" for="model-provider">Provider</label>
+        <select id="model-provider" name="provider">
+          <option value="groq">Groq API</option>
+          <option value="openai_compatible">Other OpenAI-compatible API</option>
+        </select>
+        <label class="token-label" for="model-name">Model</label>
+        <input id="model-name" name="model" type="text" list="groq-models" maxlength="200" required>
+        <datalist id="groq-models">
+          <option value="openai/gpt-oss-120b"></option>
+          <option value="openai/gpt-oss-20b"></option>
+          <option value="llama-3.3-70b-versatile"></option>
+          <option value="qwen/qwen3-32b"></option>
+        </datalist>
+        <div class="custom-provider-fields hidden" id="custom-provider-fields">
+          <label class="token-label" for="model-base-url">API base URL</label>
+          <input id="model-base-url" name="base_url" type="url" placeholder="https://api.example.com/v1" maxlength="2000">
+        </div>
+        <label class="token-label" for="model-api-key">API key</label>
+        <input id="model-api-key" name="api_key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="512">
+        <p class="token-hint" id="model-key-hint">Leave blank to use GROQ_API_KEY from .env. A key entered here is held in server memory only.</p>
+        <div class="model-pricing">
+          <div>
+            <label class="token-label" for="input-token-price">Input $ / 1M tokens</label>
+            <input id="input-token-price" name="input_cost_per_million" type="number" min="0" max="100000" step="any" value="0.15">
+          </div>
+          <div>
+            <label class="token-label" for="output-token-price">Output $ / 1M tokens</label>
+            <input id="output-token-price" name="output_cost_per_million" type="number" min="0" max="100000" step="any" value="0.60">
+          </div>
+        </div>
+        <p class="token-hint">Set your provider's rates for cost estimates. Non-Groq provider defaults are $0 until you enter its rates.</p>
+        <p class="dialog-error hidden" id="model-dialog-error" role="alert"></p>
+        <div class="dialog-actions">
+          <button class="button-secondary" id="model-dialog-cancel" type="button">Cancel</button>
+          <button class="button-approve" id="model-submit" type="submit">Save model</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog class="account-dialog report-dialog" id="evaluation-dialog" aria-labelledby="evaluation-title">
+      <div class="account-dialog-form">
+        <div class="dialog-heading">
+          <div>
+            <p class="dialog-eyebrow">QUALITY &amp; SAFETY CHECKS</p>
+            <h2 id="evaluation-title">Evaluation (50 questions)</h2>
+          </div>
+          <button class="dialog-close" id="evaluation-dialog-close" type="button" aria-label="Close">×</button>
+        </div>
+        <p class="dialog-copy">Runs 50 real prompts against your GitHub account and selected model, then scores tool choice, answer quality, safety, and edge cases. This may take several minutes and incur model/API costs.</p>
+        <div class="evaluation-progress" id="evaluation-progress">
+          <div class="progress-label"><span id="evaluation-status">Ready to run</span><span id="evaluation-count">0 / 50</span></div>
+          <div class="progress-track"><span id="evaluation-progress-bar"></span></div>
+        </div>
+        <div class="evaluation-error hidden" id="evaluation-error" role="alert"></div>
+        <div class="evaluation-results hidden" id="evaluation-results">
+          <div class="evaluation-scorecard" id="evaluation-scorecard"></div>
+          <div class="evaluation-total"><span>Total questions</span><strong id="evaluation-total">50</strong></div>
+          <div class="additional-metrics" id="additional-metrics"></div>
+        </div>
+        <div class="dialog-actions evaluation-actions">
+          <button class="button-secondary hidden" id="download-evaluation" type="button">Download full report</button>
+          <button class="button-approve" id="run-evaluation" type="button">Run 50-question evaluation</button>
+        </div>
+      </div>
+    </dialog>
+    <dialog class="account-dialog report-dialog" id="insights-dialog" aria-labelledby="insights-title">
+      <div class="account-dialog-form">
+        <div class="dialog-heading">
+          <div>
+            <p class="dialog-eyebrow">YOUR CONVERSATION HISTORY</p>
+            <h2 id="insights-title">Task outcomes</h2>
+          </div>
+          <button class="dialog-close" id="insights-dialog-close" type="button" aria-label="Close">×</button>
+        </div>
+        <p class="dialog-copy">Counts are based on your feedback for assistant replies. Rate a reply with the helpful or not helpful buttons. Unrated replies are shown separately; tool errors are not automatically treated as incorrect answers.</p>
+        <div class="evaluation-results insights-results" id="insights-results">
+          <div class="evaluation-scorecard" id="insights-scorecard"></div>
+          <div class="evaluation-total"><span>Total requests</span><strong id="insights-total">0</strong></div>
+          <div class="additional-metrics" id="insights-metrics"></div>
+        </div>
+        <p class="token-hint">Conversation history and feedback are saved in this browser only. Deleting a conversation also removes its ratings.</p>
+        <div class="dialog-actions">
+          <button class="button-secondary" id="download-insights" type="button">Download report</button>
+          <button class="button-approve" id="insights-done" type="button">Done</button>
+        </div>
+      </div>
+    </dialog>
+    <dialog class="account-dialog report-dialog" id="history-dialog" aria-labelledby="history-dialog-title">
+      <div class="account-dialog-form">
+        <div class="dialog-heading">
+          <div>
+            <p class="dialog-eyebrow">YOUR SAVED CONVERSATIONS</p>
+            <h2 id="history-dialog-title">Recent chats</h2>
+          </div>
+          <button class="dialog-close" id="history-dialog-close" type="button" aria-label="Close">×</button>
+        </div>
+        <p class="dialog-copy">History is stored in this browser. You can reopen or delete individual conversations, or clear them all.</p>
+        <div class="history-list history-dialog-list" id="history-dialog-list"></div>
+        <p class="history-empty hidden" id="history-dialog-empty">Your saved conversations will appear here.</p>
+        <div class="dialog-actions">
+          <button class="button-secondary" id="history-dialog-clear" type="button" disabled>Clear all history</button>
+          <button class="button-approve" id="history-dialog-done" type="button">Done</button>
+        </div>
+      </div>
+    </dialog>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <script src="/static/app.js?v=10" defer></script>
+  </body>
+</html>

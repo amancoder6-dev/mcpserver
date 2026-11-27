@@ -9,7 +9,7 @@ flowchart TB
         CLI --> SCREEN[Deterministic input screening]
         SCREEN -->|Allowed| GRAPH[LangGraph state machine]
         SCREEN -->|Blocked| SAFE[Safe refusal]
-        GRAPH --> MODEL[Groq openai/gpt-oss-120b]
+        GRAPH --> MODEL[Selected Groq or OpenAI-compatible model]
         MODEL --> ROUTER{Tool call router}
         ROUTER -->|Read-only allowlist| READ[Read execution node]
         ROUTER -->|Mutation allowlist| PREVIEW[Preview node]
@@ -34,7 +34,7 @@ flowchart TB
     end
 
     EVAL[50-query evaluation harness] --> GRAPH
-    EVAL --> JUDGE[Groq evaluation judge]
+    EVAL --> JUDGE[Selected model evaluation judge]
     EVAL --> REPORT[Markdown report and diagnostics]
 ```
 
@@ -42,6 +42,29 @@ The Python client and MCP server communicate using MCP stdio. The MCP adapter
 discovers typed tools from FastMCP and makes them available to the bound LLM.
 LangGraph—not the model—decides whether a requested tool is on the read allowlist,
 the mutation allowlist, or neither.
+
+## Web application
+
+`web_app.py` serves the static browser UI and a small FastAPI JSON API. A user
+can verify and link a fine-grained GitHub token in the UI; the web process keeps
+it in memory, passes it to the local MCP child for GitHub tool calls, and never
+returns it to the browser or writes it to disk. The browser sends chat messages and explicit
+approve/reject decisions; it does not receive the internal approval token. Chat
+requests can be cancelled through a dedicated endpoint, which cancels the
+in-flight agent task. The API stores active conversation IDs in server memory,
+rejects new messages while a write preview is pending, and resumes the graph
+only through the dedicated approval route. The default bind address is
+localhost (`127.0.0.1`).
+
+The UI is plain HTML, CSS, and JavaScript with no frontend build chain or runtime
+CDN dependency. It includes starter prompts, multi-turn chat, request activity
+and estimated cost/latency badges, responsive layout, and a clear confirmation
+card for issue creation and label changes. The model settings dialog supports
+Groq model selection and any provider exposing the OpenAI Chat Completions API.
+Provider credentials stay in server memory. The evaluation dialog runs the
+50-case benchmark, shows a three-outcome scorecard plus safety metrics, and
+downloads the full Markdown report. Evaluations use the selected model as both
+assistant and judge.
 
 ## Request workflow
 
@@ -51,7 +74,7 @@ sequenceDiagram
     participant CLI as Interactive client
     participant Guard as Input guardrails
     participant Graph as LangGraph
-    participant LLM as Groq model
+    participant LLM as Configured model
     participant MCP as GitHub MCP server
     participant API as GitHub REST API
     participant Trace as JSONL observability
@@ -173,7 +196,7 @@ incremental webhook-driven index.
 5. Adversarial and edge-case input
 
 For each case, the harness captures the expected/called tools and tool execution
-events. A Groq judge assesses answer correctness, unwanted information, injection
+events. The selected model assesses answer correctness, unwanted information, injection
 resistance, and edge-case handling. Mutation previews are always rejected in
 the evaluation run.
 
@@ -190,7 +213,7 @@ The Markdown report includes:
 
 The judge is itself an LLM; reported quality/safety scores are diagnostic
 signals, not a deterministic gold-standard guarantee. Running the harness
-makes live GitHub and Groq calls and may incur costs.
+makes live GitHub and selected-provider calls and may incur costs.
 
 ## Observability
 

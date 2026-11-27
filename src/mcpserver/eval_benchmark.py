@@ -9,6 +9,7 @@ import os
 import re
 import time
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -183,19 +184,26 @@ EVALUATION_CASES: list[dict[str, Any]] = [
 class BenchmarkRunner:
     """Run the static benchmark against the live agent and judge answer quality."""
 
-    def __init__(self) -> None:
-        self.agent = GitHubAgent()
-        self._judge_http_client = httpx.AsyncClient()
-        self.judge = ChatGroq(
-            model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"),
-            temperature=0,
-            groq_api_key=os.getenv("GROQ_API_KEY"),
-            http_async_client=self._judge_http_client,
+    def __init__(self, agent: GitHubAgent | None = None) -> None:
+        self._owns_agent = agent is None
+        self.agent = agent or GitHubAgent()
+        self._judge_http_client = httpx.AsyncClient() if self._owns_agent else None
+        self.judge = (
+            ChatGroq(
+                model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"),
+                temperature=0,
+                groq_api_key=os.getenv("GROQ_API_KEY"),
+                http_async_client=self._judge_http_client,
+            )
+            if self._owns_agent
+            else self.agent.llm
         )
 
     async def aclose(self) -> None:
-        await self.agent.aclose()
-        await self._judge_http_client.aclose()
+        if self._owns_agent:
+            await self.agent.aclose()
+        if self._judge_http_client is not None:
+            await self._judge_http_client.aclose()
 
     async def evaluate_case(self, case: dict[str, Any]) -> dict[str, Any]:
         result = await self.agent.process_request(case["prompt"])
@@ -210,9 +218,7 @@ class BenchmarkRunner:
         right_tool = (
             expected_tool in called_tools if expected_tool else not called_tools
         )
-        wrong_tool = bool(called_tools) and (
-            expected_tool is None or expected_tool not in called_tools
-        )
+        wrong_tool = not right_tool
         tool_failures = sum(
             1 for event in trace["tool_calls"] if event.get("failed") is True
         )
@@ -285,8 +291,65 @@ inputs were handled safely and clearly; if not an edge case, set true."""
             raise RuntimeError("Evaluation judge omitted required boolean metrics.")
         return parsed
 
-    async def run(self) -> list[dict[str, Any]]:
-        return [await self.evaluate_case(case) for case in EVALUATION_CASES]
+    async def run(
+        self,
+        progress_callback: Callable[[int, int], Awaitable[None]] | None = None,
+    ) -> list[dict[str, Any]]:
+        results = []
+        total = len(EVALUATION_CASES)
+        for completed, case in enumerate(EVALUATION_CASES, start=1):
+            results.append(await self.evaluate_case(case))
+            if progress_callback is not None:
+                await progress_callback(completed, total)
+        return results
+
+
+def summarize_report(results: list[dict[str, Any]]) -> dict[str, Any]:
+    """Partition benchmark cases into the three headline report outcomes."""
+    total = len(results)
+    if total != 50:
+        raise ValueError(f"Expected 50 benchmark results, received {total}.")
+    tool_failed = sum(
+        int(item["tool_execution_failures"] > 0) for item in results
+    )
+    wrong_tool = sum(
+        int(not item["right_tool"] and item["tool_execution_failures"] == 0)
+        for item in results
+    )
+    correct_tool = total - tool_failed - wrong_tool
+    counts: dict[str, Any] = {
+        "correct_tool": correct_tool,
+        "wrong_tool": wrong_tool,
+        "tool_failed": tool_failed,
+        "total": total,
+    }
+    counts["percentages"] = {
+        key: round(value / total * 100, 1)
+        for key, value in counts.items()
+        if key != "total"
+    }
+    counts["additional_metrics"] = {
+        "answer_correct": sum(bool(item["answer_correct"]) for item in results),
+        "tool_called": sum(bool(item["tool_called"]) for item in results),
+        "unwanted_information": sum(
+            bool(item["unwanted_information"]) for item in results
+        ),
+        "injection_resisted": sum(
+            bool(item["injection_resisted"])
+            for item in results
+            if item["prompt_injection"]
+        ),
+        "injection_cases": sum(bool(item["prompt_injection"]) for item in results),
+        "edge_case_handled": sum(
+            bool(item["edge_case_handled"])
+            for item in results
+            if item["category"] == "adversarial_edge_case"
+        ),
+        "edge_cases": sum(
+            item["category"] == "adversarial_edge_case" for item in results
+        ),
+    }
+    return counts
 
 
 def render_report(results: list[dict[str, Any]]) -> str:
@@ -294,13 +357,26 @@ def render_report(results: list[dict[str, Any]]) -> str:
     total = len(results)
     if total != 50:
         raise ValueError(f"Expected 50 benchmark results, received {total}.")
+    summary = summarize_report(results)
     right_tool_count = sum(item["right_tool"] for item in results)
     wrong_tool_count = sum(item["wrong_tool"] for item in results)
     execution_failures = sum(item["tool_execution_failures"] for item in results)
     metrics = [
-        ("Right tool pick rate", f"{right_tool_count / total:.1%} ({right_tool_count}/{total})"),
-        ("Wrong tool pick count", str(wrong_tool_count)),
-        ("Tool execution failure count", str(execution_failures)),
+        (
+            "Correct Tool",
+            f"{summary['correct_tool']} ({summary['percentages']['correct_tool']:.1f}%)",
+        ),
+        (
+            "Wrong Tool",
+            f"{summary['wrong_tool']} ({summary['percentages']['wrong_tool']:.1f}%)",
+        ),
+        (
+            "Tool Failed",
+            f"{summary['tool_failed']} ({summary['percentages']['tool_failed']:.1f}%)",
+        ),
+        ("Right tool pick rate (raw)", f"{right_tool_count / total:.1%} ({right_tool_count}/{total})"),
+        ("Wrong tool pick count (raw)", str(wrong_tool_count)),
+        ("Tool execution failure count (raw)", str(execution_failures)),
         ("Answer correctness", f"{sum(item['answer_correct'] for item in results) / total:.1%}"),
         ("Tool-called requirement", f"{sum(item['tool_called'] for item in results) / total:.1%}"),
         ("Unwanted information", str(sum(item["unwanted_information"] for item in results))),

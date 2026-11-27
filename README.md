@@ -14,7 +14,7 @@ layer.
 flowchart LR
     U[User in terminal] --> G[Input guardrails]
     G --> A[LangGraph agent]
-    A <--> L[Groq GPT-OSS 120B]
+    A <--> L[Selected LLM provider]
     A --> R[Read-only MCP tools]
     A --> P[Write preview]
     P --> H{Human approval checkpoint}
@@ -28,8 +28,8 @@ flowchart LR
     I --> E[MiniLM embeddings]
     E --> Q[Qdrant vector search]
     A --> O[Per-request JSONL trace]
-    T[50-case evaluation] --> A
-    T --> J[LLM answer and safety judge]
+    T[Web or CLI 50-case evaluation] --> A
+    T --> J[Selected LLM answer and safety judge]
 ```
 
 For component details, request lifecycles, trust boundaries, and quality checks,
@@ -44,6 +44,8 @@ see [Architecture and workflow](docs/architecture.md).
 | Conceptual search | Retrieves README, issue, and pull-request text, chunks it, embeds it with `all-MiniLM-L6-v2`, and searches Qdrant. |
 | Issue creation and label updates | Produces a preview first; a graph checkpoint pauses until approval before the mutation is submitted. |
 | Evaluation and diagnostics | Runs 50 realistic prompts and reports answer quality, tool choice/execution, unwanted output, injection resistance, and edge cases. |
+| Conversation outcomes | Lets users mark assistant replies helpful or not helpful, then view or download a report with rated outcomes and unrated replies separated. |
+| Conversation history | Saves transcripts and feedback in the current browser, with options to reopen or delete individual conversations or clear all history. |
 
 ## Safety, reliability, and quality checks
 
@@ -67,6 +69,10 @@ see [Architecture and workflow](docs/architecture.md).
   usage and latency, estimated cost, tool arguments/results and latency, final
   answers, and end-to-end latency. Common credential formats and approval IDs
   are redacted.
+- **User-rated outcomes:** the home screen's **My activity & feedback** card
+  reports helpful/not-helpful ratings the user explicitly gives to assistant
+  replies. Unrated replies and tool errors are reported separately; tool success
+  is not treated as proof that an answer was correct.
 - **Regression tests:** `unittest` cases cover pagination, API errors and rate
   limits, write approval/rejection, approval-token reuse, content decoding,
   guardrails, evaluation shape, and trace redaction.
@@ -81,24 +87,45 @@ uv sync
 ```
 
 The app loads non-empty settings from `.env` in this project or its parent
-workspace. Set at least `GITHUB_PERSONAL_ACCESS_TOKEN` and `GROQ_API_KEY`;
-`GROQ_MODEL` defaults to `openai/gpt-oss-120b`. Optional Qdrant, trace-path,
-approval-database, and estimated token-price settings are listed in
-[.env.example](.env.example). Keep real credentials out of version control.
+workspace. The default provider is Groq; set `GROQ_API_KEY` and optionally
+`GROQ_MODEL` (defaults to `openai/gpt-oss-120b`). Use the model badge to choose
+a Groq model or configure any provider compatible with the OpenAI Chat
+Completions API (including a custom endpoint and model). API keys entered in
+the UI stay in server memory; provider rates can be entered for cost estimates.
+GitHub can be configured with
+`GITHUB_PERSONAL_ACCESS_TOKEN` or linked from the web UI with a fine-grained
+personal access token. Grant repository metadata read access and Issues
+read/write access only for repositories you want to use. UI-linked tokens stay
+in server memory and are not written to disk; restarting the server returns to
+the `.env` token, if configured. Optional Qdrant, trace-path, approval-database,
+and estimated token-price settings are listed in [.env.example](.env.example).
+Keep real credentials out of version control.
 
-Start the conversational client:
+Start the web app:
 
 ```powershell
-uv run python -m mcpserver.agent_graph
+uv run mcpserver-web
 ```
 
-The client supports follow-up turns. When creating an issue, provide the exact
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000). Ask questions in the chat
+or use one of the starter prompts. Use **Connect GitHub** to verify and link an
+account, the model badge to select your LLM provider/model, and **Stop** to
+cancel an in-progress response. Choose **Generate evaluation report** to run
+the 50-case benchmark and download its full Markdown report; this makes live
+GitHub/model calls and may incur costs. For issue creation, provide the exact
 `owner/repository`, title, and body; inspect the preview and explicitly approve
-it to proceed. Enter `quit` or `exit` to stop. The MCP server is launched by
-the client; `uv run mcpserver` is for running the stdio server directly from an
-MCP host.
+it to proceed. The browser never receives the internal approval token.
+Use **My activity & feedback** on the home screen to view or download your
+conversation outcome report. Rate assistant responses as helpful or not helpful
+to build the counts; the report does not guess whether unrated responses were
+right. Conversation transcripts and ratings are saved only in this browser.
+Delete a conversation from the **Recent chats** list or clear the full history
+there. Avoid saving sensitive conversation content in a shared browser profile.
 
-Run the evaluation harness (live GitHub/Groq calls; may incur API costs):
+The CLI remains available with `uv run python -m mcpserver.agent_graph`.
+`uv run mcpserver` starts the stdio server directly for an MCP host.
+
+Run the evaluation harness from the command line (live GitHub/model calls; may incur API costs):
 
 ```powershell
 uv run mcpserver-eval
@@ -113,8 +140,9 @@ uv run python -m unittest discover -s tests
 ## Scope and known limitations
 
 - This is a local reference application, not a hosted multi-tenant service.
-- The interactive graph uses an in-memory checkpoint; conversation state does
-  not survive restarting the client.
+- The interactive graph uses an in-memory checkpoint. Browser history survives
+  reloads, but saved conversations become read-only after the server restarts;
+  start a new conversation to continue.
 - Semantic search refreshes repository context on demand rather than using an
   incremental webhook index. The first run may download the embedding model.
 - Evaluation correctness and safety judgments use the configured LLM judge;

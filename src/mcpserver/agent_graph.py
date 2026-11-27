@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -18,7 +19,9 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.types import Command
 from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_mcp_adapters.sessions import StdioConnection
 from langchain_groq import ChatGroq
+from langchain_openai import ChatOpenAI
 
 from mcpserver.config import load_environment
 from mcpserver.guardrails import SYSTEM_POLICY, screen_user_input
@@ -34,6 +37,35 @@ READ_ONLY_TOOLS = frozenset(
     }
 )
 MUTATING_TOOLS = frozenset({"create_github_issue", "add_issue_labels"})
+MCP_ENVIRONMENT_KEYS = (
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "VIRTUAL_ENV",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "QDRANT_URL",
+    "QDRANT_API_KEY",
+    "QDRANT_LOCAL_PATH",
+    "EMBEDDING_MODEL",
+    "APPROVAL_DB_PATH",
+    "OBSERVABILITY_LOG_PATH",
+    "HF_HOME",
+    "HF_HUB_CACHE",
+    "TRANSFORMERS_CACHE",
+    "TORCH_HOME",
+)
 
 
 class AgentState(TypedDict, total=False):
@@ -54,24 +86,75 @@ class AgentResult(TypedDict):
 class GitHubAgent:
     """Run one user request through the MCP-backed, write-gated LangGraph."""
 
-    def __init__(self) -> None:
-        self.model_name = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+    def __init__(
+        self,
+        github_token: str | None = None,
+        *,
+        model_provider: str | None = None,
+        model_name: str | None = None,
+        model_api_key: str | None = None,
+        model_base_url: str | None = None,
+        input_cost_per_million: float | None = None,
+        output_cost_per_million: float | None = None,
+    ) -> None:
+        self.model_provider = model_provider or os.getenv("LLM_PROVIDER", "groq")
+        self.model_name = model_name or os.getenv(
+            "LLM_MODEL", os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+        )
+        self.model_base_url = model_base_url
+        self.input_cost_per_million = (
+            input_cost_per_million
+            if input_cost_per_million is not None
+            else float(os.getenv("GROQ_INPUT_USD_PER_MILLION", "0.15"))
+            if self.model_provider == "groq"
+            else 0.0
+        )
+        self.output_cost_per_million = (
+            output_cost_per_million
+            if output_cost_per_million is not None
+            else float(os.getenv("GROQ_OUTPUT_USD_PER_MILLION", "0.60"))
+            if self.model_provider == "groq"
+            else 0.0
+        )
+        if self.model_provider not in {"groq", "openai_compatible"}:
+            raise ValueError(f"Unsupported LLM provider: {self.model_provider}")
         self._http_async_client = httpx.AsyncClient()
-        self.llm = ChatGroq(
-            model=self.model_name,
-            temperature=0,
-            groq_api_key=os.getenv("GROQ_API_KEY"),
-            http_async_client=self._http_async_client,
-        )
-        self.mcp_client = MultiServerMCPClient(
-            {
-                "github": {
-                    "transport": "stdio",
-                    "command": sys.executable,
-                    "args": ["-m", "mcpserver.mcp_github_server"],
-                }
+        if self.model_provider == "groq":
+            api_key = model_api_key or os.getenv("GROQ_API_KEY") or "not-configured"
+            self.llm = ChatGroq(
+                model=self.model_name,
+                temperature=0,
+                groq_api_key=api_key,
+                http_async_client=self._http_async_client,
+            )
+        elif self.model_provider == "openai_compatible":
+            api_key = model_api_key or os.getenv("OPENAI_API_KEY") or "not-configured"
+            base_url = (
+                model_base_url
+                or os.getenv("LLM_BASE_URL")
+                or "https://api.openai.com/v1"
+            )
+            self.llm = ChatOpenAI(
+                model=self.model_name,
+                temperature=0,
+                api_key=api_key,
+                base_url=base_url,
+                http_async_client=self._http_async_client,
+            )
+        github_connection: StdioConnection = {
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": ["-m", "mcpserver.mcp_github_server"],
+        }
+        if github_token is not None:
+            child_environment = {
+                key: value
+                for key, value in os.environ.items()
+                if key in MCP_ENVIRONMENT_KEYS
             }
-        )
+            child_environment["GITHUB_PERSONAL_ACCESS_TOKEN"] = github_token
+            github_connection["env"] = child_environment
+        self.mcp_client = MultiServerMCPClient({"github": github_connection})
         self._tools: dict[str, Any] = {}
         self._graph: Any = None
         self._traces: dict[str, RequestTrace] = {}
@@ -101,9 +184,9 @@ class GitHubAgent:
             output_tokens = int(usage.get("output_tokens", 0))
             cost = (
                 input_tokens
-                * float(os.getenv("GROQ_INPUT_USD_PER_MILLION", "0.15"))
+                * self.input_cost_per_million
                 + output_tokens
-                * float(os.getenv("GROQ_OUTPUT_USD_PER_MILLION", "0.60"))
+                * self.output_cost_per_million
             ) / 1_000_000
             trace.record_llm(
                 model=self.model_name,
@@ -279,10 +362,16 @@ class GitHubAgent:
             return self._result(trace, thread_id, answer, False, [])
 
         await self.initialize()
-        result = await self._graph.ainvoke(
-            {"messages": [HumanMessage(content=user_input)]},
-            config={"configurable": {"thread_id": thread_id}},
-        )
+        try:
+            result = await self._graph.ainvoke(
+                {"messages": [HumanMessage(content=user_input)]},
+                config={"configurable": {"thread_id": thread_id}},
+            )
+        except asyncio.CancelledError:
+            trace.finish("Request cancelled.")
+            trace.persist()
+            self._traces.pop(thread_id, None)
+            raise
         return self._format_result(result, trace, thread_id)
 
     async def continue_request(
@@ -299,10 +388,16 @@ class GitHubAgent:
         if self._graph is None:
             raise ValueError("The conversation is not initialized.")
         self._traces[thread_id] = trace
-        result = await self._graph.ainvoke(
-            {"messages": [HumanMessage(content=user_input)]},
-            config={"configurable": {"thread_id": thread_id}},
-        )
+        try:
+            result = await self._graph.ainvoke(
+                {"messages": [HumanMessage(content=user_input)]},
+                config={"configurable": {"thread_id": thread_id}},
+            )
+        except asyncio.CancelledError:
+            trace.finish("Request cancelled.")
+            trace.persist()
+            self._traces.pop(thread_id, None)
+            raise
         return self._format_result(result, trace, thread_id)
 
     async def resume_request(self, thread_id: str, approved: bool) -> AgentResult:
