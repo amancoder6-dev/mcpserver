@@ -22,6 +22,7 @@ from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_mcp_adapters.sessions import StdioConnection
 from langchain_groq import ChatGroq
 from langchain_openai import ChatOpenAI
+from langgraph.errors import GraphRecursionError
 
 from mcpserver.config import load_environment
 from mcpserver.guardrails import SYSTEM_POLICY, screen_user_input
@@ -33,10 +34,17 @@ READ_ONLY_TOOLS = frozenset(
     {
         "list_user_repositories",
         "get_repository_issues",
+        "search_github_content",
+        "get_recent_commits",
+        "search_repository_discussions",
         "semantic_search_github_context",
     }
 )
 MUTATING_TOOLS = frozenset({"create_github_issue", "add_issue_labels"})
+MAX_AGENT_GRAPH_STEPS = 16
+AGENT_REQUEST_TIMEOUT_SECONDS = 120
+TOOL_EXECUTION_TIMEOUT_SECONDS = 45
+MODEL_REQUEST_TIMEOUT_SECONDS = 60
 MCP_ENVIRONMENT_KEYS = (
     "PATH",
     "SYSTEMROOT",
@@ -72,6 +80,7 @@ class AgentState(TypedDict, total=False):
     messages: Annotated[list[AnyMessage], add_messages]
     pending_writes: list[dict[str, Any]]
     approved: bool
+    finish_after_search_repeat: bool
 
 
 class AgentResult(TypedDict):
@@ -118,7 +127,9 @@ class GitHubAgent:
         )
         if self.model_provider not in {"groq", "openai_compatible"}:
             raise ValueError(f"Unsupported LLM provider: {self.model_provider}")
-        self._http_async_client = httpx.AsyncClient()
+        self._http_async_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(MODEL_REQUEST_TIMEOUT_SECONDS, connect=10.0)
+        )
         if self.model_provider == "groq":
             api_key = model_api_key or os.getenv("GROQ_API_KEY") or "not-configured"
             self.llm = ChatGroq(
@@ -221,11 +232,16 @@ class GitHubAgent:
         def route_after_previews(state: AgentState) -> str:
             return "commit_writes" if state.get("pending_writes") else "assistant"
 
+        def route_after_reads(state: AgentState) -> str:
+            return END if state.get("finish_after_search_repeat") else "assistant"
+
         async def execute_reads(
             state: AgentState, config: RunnableConfig
-        ) -> dict[str, list[ToolMessage]]:
+        ) -> dict[str, Any]:
             calls = getattr(state["messages"][-1], "tool_calls", [])
             results: list[ToolMessage] = []
+            repeated_search_result: Any = None
+            repeated_search_name: str | None = None
             for call in calls:
                 if call["name"] not in READ_ONLY_TOOLS:
                     results.append(
@@ -238,8 +254,44 @@ class GitHubAgent:
                         )
                     )
                     continue
+                trace = self._trace_for(config)
+                if call["name"] in {
+                    "search_github_content",
+                    "search_repository_discussions",
+                }:
+                    previous_search = next(
+                        (
+                            event
+                            for event in trace.tool_calls
+                            if event["name"] == call["name"]
+                        ),
+                        None,
+                    )
+                    if previous_search is not None:
+                        trace.record_tool(
+                            name=call["name"],
+                            arguments=call["args"],
+                            result={
+                                "suppressed": True,
+                                "reason": "Only one search of this type is run per request.",
+                            },
+                            latency_ms=0,
+                            failed=False,
+                        )
+                        results.append(
+                            ToolMessage(
+                                content=(
+                                    "This search already ran for the request. Do not "
+                                    "search synonyms or issue another search."
+                                ),
+                                tool_call_id=call["id"],
+                            )
+                        )
+                        repeated_search_result = previous_search.get("result")
+                        repeated_search_name = call["name"]
+                        continue
                 result = await self._invoke_tool(
-                    call["name"], call["args"], self._trace_for(config)
+                    call["name"], call["args"], trace
                 )
                 results.append(
                     ToolMessage(
@@ -247,6 +299,19 @@ class GitHubAgent:
                         tool_call_id=call["id"],
                     )
                 )
+            if repeated_search_name is not None:
+                results.append(
+                    AIMessage(
+                        content=self._search_summary(
+                            repeated_search_name,
+                            repeated_search_result,
+                        )
+                    )
+                )
+                return {
+                    "messages": results,
+                    "finish_after_search_repeat": True,
+                }
             return {"messages": results}
 
         async def prepare_writes(
@@ -341,7 +406,7 @@ class GitHubAgent:
         builder.add_node("commit_writes", commit_writes)
         builder.add_edge(START, "assistant")
         builder.add_conditional_edges("assistant", route_after_model)
-        builder.add_edge("execute_reads", "assistant")
+        builder.add_conditional_edges("execute_reads", route_after_reads)
         builder.add_conditional_edges("prepare_writes", route_after_previews)
         builder.add_edge("commit_writes", "assistant")
         self._graph = builder.compile(
@@ -361,14 +426,32 @@ class GitHubAgent:
             trace.persist()
             return self._result(trace, thread_id, answer, False, [])
 
-        await self.initialize()
+        async def run_graph() -> dict[str, Any]:
+            await self.initialize()
+            return await self._graph.ainvoke(
+                {
+                    "messages": [HumanMessage(content=user_input)],
+                    "finish_after_search_repeat": False,
+                },
+                config=self._graph_config(thread_id),
+            )
+
         try:
-            result = await self._graph.ainvoke(
-                {"messages": [HumanMessage(content=user_input)]},
-                config={"configurable": {"thread_id": thread_id}},
+            result = await asyncio.wait_for(
+                run_graph(),
+                timeout=AGENT_REQUEST_TIMEOUT_SECONDS,
             )
         except asyncio.CancelledError:
             trace.finish("Request cancelled.")
+            trace.persist()
+            self._traces.pop(thread_id, None)
+            raise
+        except GraphRecursionError:
+            return self._recursion_limit_result(trace, thread_id)
+        except asyncio.TimeoutError:
+            return self._request_timeout_result(trace, thread_id)
+        except Exception as exc:
+            trace.finish(f"Request failed ({type(exc).__name__}).")
             trace.persist()
             self._traces.pop(thread_id, None)
             raise
@@ -389,12 +472,27 @@ class GitHubAgent:
             raise ValueError("The conversation is not initialized.")
         self._traces[thread_id] = trace
         try:
-            result = await self._graph.ainvoke(
-                {"messages": [HumanMessage(content=user_input)]},
-                config={"configurable": {"thread_id": thread_id}},
+            result = await asyncio.wait_for(
+                self._graph.ainvoke(
+                    {
+                        "messages": [HumanMessage(content=user_input)],
+                        "finish_after_search_repeat": False,
+                    },
+                    config=self._graph_config(thread_id),
+                ),
+                timeout=AGENT_REQUEST_TIMEOUT_SECONDS,
             )
         except asyncio.CancelledError:
             trace.finish("Request cancelled.")
+            trace.persist()
+            self._traces.pop(thread_id, None)
+            raise
+        except GraphRecursionError:
+            return self._recursion_limit_result(trace, thread_id)
+        except asyncio.TimeoutError:
+            return self._request_timeout_result(trace, thread_id)
+        except Exception as exc:
+            trace.finish(f"Request failed ({type(exc).__name__}).")
             trace.persist()
             self._traces.pop(thread_id, None)
             raise
@@ -408,11 +506,58 @@ class GitHubAgent:
         config = {"configurable": {"thread_id": thread_id}}
         if "commit_writes" not in self._graph.get_state(config).next:
             raise ValueError("This request is not waiting for write approval.")
-        result = await self._graph.ainvoke(
-            Command(update={"approved": approved}),
-            config=config,
-        )
+        try:
+            result = await self._graph.ainvoke(
+                Command(update={"approved": approved}),
+                config={**config, "recursion_limit": MAX_AGENT_GRAPH_STEPS},
+            )
+        except asyncio.CancelledError:
+            trace.finish("Request cancelled.")
+            trace.persist()
+            self._traces.pop(thread_id, None)
+            raise
+        except GraphRecursionError:
+            return self._recursion_limit_result(trace, thread_id)
+        except Exception as exc:
+            trace.finish(f"Request failed ({type(exc).__name__}).")
+            trace.persist()
+            self._traces.pop(thread_id, None)
+            raise
         return self._format_result(result, trace, thread_id)
+
+    def _graph_config(self, thread_id: str) -> dict[str, Any]:
+        return {
+            "configurable": {"thread_id": thread_id},
+            "recursion_limit": MAX_AGENT_GRAPH_STEPS,
+        }
+
+    def _recursion_limit_result(
+        self, trace: RequestTrace, thread_id: str
+    ) -> AgentResult:
+        message = (
+            "I couldn't complete that request within the allowed number of steps. "
+            "Try narrowing the request or specifying the repository owner."
+        )
+        self._graph.checkpointer.delete_thread(thread_id)
+        trace.finish(message)
+        trace.persist()
+        self._traces.pop(thread_id, None)
+        return self._result(trace, thread_id, message, False, [])
+
+    def _request_timeout_result(
+        self, trace: RequestTrace, thread_id: str
+    ) -> AgentResult:
+        message = (
+            f"I couldn't finish that request within "
+            f"{AGENT_REQUEST_TIMEOUT_SECONDS} seconds. Try again with a narrower "
+            "repository scope."
+        )
+        if self._graph is not None:
+            self._graph.checkpointer.delete_thread(thread_id)
+        trace.finish(message)
+        trace.persist()
+        self._traces.pop(thread_id, None)
+        return self._result(trace, thread_id, message, False, [])
 
     async def _invoke_tool(
         self, name: str, arguments: dict[str, Any], trace: RequestTrace
@@ -436,8 +581,25 @@ class GitHubAgent:
         failed = False
         diagnostic_traceback = None
         try:
-            result = await tool.ainvoke(arguments)
+            result = await asyncio.wait_for(
+                tool.ainvoke(arguments),
+                timeout=TOOL_EXECUTION_TIMEOUT_SECONDS,
+            )
             result = self._decode_tool_result(result)
+            failed = isinstance(result, dict) and "error_code" in result
+        except asyncio.TimeoutError:
+            failed = True
+            result = {
+                "error_code": "tool_execution_timeout",
+                "reason": (
+                    f"{name} timed out after "
+                    f"{TOOL_EXECUTION_TIMEOUT_SECONDS} seconds."
+                ),
+                "remediation_hint": (
+                    "Retry the request. If the timeout persists, narrow the repository "
+                    "scope or check GitHub and embedding-service availability."
+                ),
+            }
         except Exception as exc:
             failed = True
             diagnostic_traceback = traceback.format_exc()
@@ -522,6 +684,94 @@ class GitHubAgent:
         trace.persist()
         self._traces.pop(thread_id, None)
         return self._result(trace, thread_id, answer, False, [])
+
+    @staticmethod
+    def _search_summary(tool_name: str, result: Any) -> str:
+        if tool_name == "search_repository_discussions":
+            return GitHubAgent._discussion_search_summary(result)
+        if not isinstance(result, dict):
+            return "The repository search completed, but returned no usable result."
+        if result.get("error_code"):
+            return (
+                f"The repository search failed: {result.get('reason', 'unknown error')} "
+                f"{result.get('remediation_hint', '')}"
+            ).strip()
+        matches = result.get("matches")
+        if not isinstance(matches, list):
+            return "The repository search completed, but returned no usable result."
+        query = result.get("query", "the requested terms")
+        if not matches:
+            if result.get("incomplete_results"):
+                return (
+                    f"No exact matches for {query!r} were returned, but GitHub marked "
+                    "the search incomplete, so this does not confirm that no matches exist."
+                )
+            return f"No exact matches for {query!r} were found in the searched repositories."
+        lines = [
+            f"Returned {len(matches)} exact match(es) for {query!r} "
+            f"across {result.get('repositories_searched', 0)} repositories:"
+        ]
+        for match in matches[:10]:
+            if not isinstance(match, dict):
+                continue
+            location = match.get("path") or match.get("title") or "README"
+            details = [
+                f"{match.get('repository', 'unknown repository')}: {location}"
+            ]
+            if match.get("html_url"):
+                details.append(str(match["html_url"]))
+            lines.append("- " + " - ".join(details))
+        if result.get("incomplete_results"):
+            lines.append(
+                "GitHub marked code-search results incomplete; missing matches cannot "
+                "be ruled out."
+            )
+        if result.get("errors"):
+            lines.append(
+                f"{len(result['errors'])} part(s) of the repository search returned errors."
+            )
+        return "\n".join(lines)
+
+    @staticmethod
+    def _discussion_search_summary(result: Any) -> str:
+        if not isinstance(result, dict):
+            return "The discussion search completed, but returned no usable result."
+        if result.get("error_code"):
+            return (
+                f"The discussion search failed: {result.get('reason', 'unknown error')} "
+                f"{result.get('remediation_hint', '')}"
+            ).strip()
+        discussions = result.get("discussions")
+        if not isinstance(discussions, list):
+            return "The discussion search completed, but returned no usable result."
+        repository = result.get("repository", "the requested repository")
+        query = result.get("query", "the requested terms")
+        if not discussions:
+            return (
+                f"No issue or pull-request discussions matching {query!r} were found "
+                f"in {repository}."
+            )
+        total = result.get("total_count", len(discussions))
+        lines = [
+            f"Found {total} matching issue or pull-request discussion(s) in {repository}, "
+            "ordered by recent activity:"
+        ]
+        for discussion in discussions[:10]:
+            if not isinstance(discussion, dict):
+                continue
+            kind = "pull request" if discussion.get("is_pull_request") else "issue"
+            title = discussion.get("title") or "(untitled)"
+            url = discussion.get("html_url")
+            updated = discussion.get("updated_at")
+            details = [f"#{discussion.get('number')} {kind}: {title}"]
+            if updated:
+                details.append(f"updated {updated}")
+            if url:
+                details.append(str(url))
+            lines.append("- " + " - ".join(details))
+        if result.get("incomplete_results"):
+            lines.append("GitHub marked these search results as incomplete.")
+        return "\n".join(lines)
 
     @staticmethod
     def _result(

@@ -41,6 +41,9 @@ see [Architecture and workflow](docs/architecture.md).
 |---|---|
 | Repository inventory and issue totals | Enumerates visible repositories and paginates issue lists; open counts exclude pull requests. |
 | Issue lookup | Filters issues by repository, state, and labels; removes pull-request items returned by GitHub's Issues API. |
+| Exact cross-repository search | Searches indexed files, default-branch READMEs, and issue/PR discussions across repositories visible to the token; returns paths, links, and available matching snippets. |
+| Recent commits | Retrieves commit messages and metadata from a named repository or the most recently pushed visible repositories, with a bounded scan. |
+| Issue/PR discussion search | Searches GitHub issue and pull-request titles, bodies, and comments directly, ordered by recent activity. |
 | Conceptual search | Retrieves README, issue, and pull-request text, chunks it, embeds it with `all-MiniLM-L6-v2`, and searches Qdrant. |
 | Issue creation and label updates | Produces a preview first; a graph checkpoint pauses until approval before the mutation is submitted. |
 | Evaluation and diagnostics | Runs 50 realistic prompts and reports answer quality, tool choice/execution, unwanted output, injection resistance, and edge cases. |
@@ -60,8 +63,14 @@ see [Architecture and workflow](docs/architecture.md).
 - **Prompt-injection defenses:** input screening, a system policy, and explicit
   treatment of repository content/tool output as untrusted data.
 - **API resilience:** centralized HTTPX authentication, full pagination,
-  timeouts, rate-limit detection, pull-request filtering, and structured
-  remediation hints for API errors.
+  timeouts, bounded concurrent repository counts and commit lookups, search rate-limit detection,
+  pull-request filtering, and structured remediation hints for API errors.
+- **Bounded agent runs:** model calls and tools have timeouts, and each graph run
+  has an overall deadline and step limit so a stalled provider or repeated tool
+  selection returns a clear error instead of buffering indefinitely.
+- **Bounded discussion search:** keyword searches go directly to GitHub and run
+  once per request; repeated synonym searches are suppressed and the first result
+  is reported, including a clear no-matches response.
 - **Evaluation:** five categories with ten cases each; proposed writes are
   rejected during benchmark runs. The report flags tool-selection confusion and
   tool execution failures with diagnostics.
@@ -73,7 +82,7 @@ see [Architecture and workflow](docs/architecture.md).
   reports helpful/not-helpful ratings the user explicitly gives to assistant
   replies. Unrated replies and tool errors are reported separately; tool success
   is not treated as proof that an answer was correct.
-- **Regression tests:** `unittest` cases cover pagination, API errors and rate
+- **Regression tests:** `unittest` cases cover pagination, commit history and discussion search, API errors and rate
   limits, write approval/rejection, approval-token reuse, content decoding,
   guardrails, evaluation shape, and trace redaction.
 
@@ -145,6 +154,10 @@ uv run python -m unittest discover -s tests
   start a new conversation to continue.
 - Semantic search refreshes repository context on demand rather than using an
   incremental webhook index. The first run may download the embedding model.
+- Exact file search uses GitHub's code index: only default branches and indexed
+  files are searchable, and GitHub excludes some archived, very large, or inactive
+  repositories. Search responses may be incomplete or rate-limited; those conditions
+  are surfaced in the result rather than represented as "no matches."
 - Evaluation correctness and safety judgments use the configured LLM judge;
   results are useful diagnostics, not a substitute for human review or a
   deterministic gold-standard benchmark.

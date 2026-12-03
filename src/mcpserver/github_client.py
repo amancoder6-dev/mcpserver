@@ -79,11 +79,12 @@ class GitHubAPIWrapper:
         *,
         params: Mapping[str, str | int] | None = None,
         json_body: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> tuple[JSONValue, httpx.Headers]:
         """Return JSON plus response headers, normalizing HTTP and network errors."""
         try:
             response = await self._client.request(
-                method, path, params=params, json=json_body
+                method, path, params=params, json=json_body, headers=headers
             )
             if (
                 response.status_code == 403

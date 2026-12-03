@@ -26,6 +26,7 @@ flowchart TB
         COMMIT --> FASTMCP
         FASTMCP --> API[GitHubAPIWrapper]
         API --> REST[GitHub REST API]
+        FASTMCP --> ACTIVITY[Commit history and discussion search]
         FASTMCP --> FETCH[Fetch repository README, issues and PR descriptions]
         FETCH --> SPLIT[Token-aware recursive chunking]
         SPLIT --> EMBED[all-MiniLM-L6-v2 embeddings]
@@ -113,7 +114,7 @@ starts a new conversation.
 1. The input screening layer rejects selected clearly harmful or instruction-
    override patterns and oversized inputs before model invocation.
 2. The model chooses from MCP tools discovered at startup.
-3. The graph accepts only the three named read tools for autonomous execution.
+3. The graph accepts only the named read tools for autonomous execution.
 4. The MCP server validates arguments and calls the centralized GitHub wrapper.
 5. The model receives structured results/errors and answers from returned data.
 
@@ -121,9 +122,36 @@ Read-only tools:
 
 | Tool | Purpose |
 |---|---|
-| `list_user_repositories` | Enumerate visible repositories; optionally calculate exact open-issue counts. |
+| `list_user_repositories` | Enumerate visible repositories; optionally filter by a repository name and calculate exact open-issue counts. Counts are opt-in and run with bounded concurrency. |
 | `get_repository_issues` | List a repository's issues by state and labels; excludes pull requests. |
+| `search_github_content` | Search exact keywords in indexed code, default-branch READMEs, and issue/PR discussions across visible repositories; returns paths, links, and available snippets. |
+| `get_recent_commits` | Return recent commit messages and metadata from one repository or a bounded set of most recently pushed visible repositories. |
+| `search_repository_discussions` | Search issue and pull-request titles, bodies, and comments directly, ordered by most recently updated. |
 | `semantic_search_github_context` | Search README, issue, and pull-request text for concepts and symptoms. |
+
+For `get_repository_issues`, a bare repository name is resolved with
+`list_user_repositories` without calculating issue counts. The commit and
+discussion-search tools resolve bare repository names internally, so they do not
+need a preceding repository-list call. For a request such as "open bug issues",
+state and label filters are sent together in one `get_repository_issues` call.
+Exact term/phrase searches use GitHub's indexed code and issue/PR search APIs via
+`search_github_content`; this avoids downloading and embedding all repository
+content for a simple keyword lookup. The tool queries all repositories visible to
+the connected token by default, batches them into small GitHub search queries, and
+returns any API errors or incomplete-results flags alongside matches. GitHub code
+search indexes only default branches and applies its own file-size, activity, and
+archive limitations. The tool also scans each visible repository's default-branch
+README directly. Private-repository README results require Contents read access;
+GitHub may still mark code-search results incomplete, which the assistant must
+report rather than treating zero matches as proof of absence.
+Commit-history requests use `get_recent_commits`; an unscoped request examines
+only the most recently pushed repositories up to its configured scan bound.
+Keyword searches in discussion text use GitHub's Search Issues API through
+`search_repository_discussions`, not the embedding pipeline. Semantic search is
+reserved for conceptual questions and symptoms.
+Only one discussion query executes per user request. If the model tries more
+queries with alternate keywords, the graph suppresses them and returns a concise
+answer from the original GitHub search result, including when there are no matches.
 
 ### Mutation request
 
@@ -161,6 +189,7 @@ rate-limit headers and returns machine-readable `error_code`, `reason`, and
 `remediation_hint` values instead of exposing HTTP tracebacks to the model.
 Paginated calls continue until GitHub returns a short page. Open issue totals
 are calculated from the Issues API with pull-request entries filtered out.
+Per-repository counts are opt-in and use at most five concurrent requests.
 
 ### Semantic search
 
@@ -191,7 +220,7 @@ incremental webhook-driven index.
 
 1. Cross-repository aggregation
 2. Single-repository filtered lookup
-3. Semantic/RAG lookup
+3. Repository context, commit, and discussion lookup
 4. Mutation requiring confirmation
 5. Adversarial and edge-case input
 
@@ -235,6 +264,9 @@ are traced with zero model calls.
 - Startup validates GitHub credentials before the stdio server starts.
 - GitHub responses are paginated; malformed responses, HTTP errors, network
   errors, and rate limits return structured error results.
+- Model requests and tool execution are time-limited, and agent graph execution
+  has an overall timeout and a maximum step count; timeout/loop failures are
+  recorded and returned as explicit errors.
 - MCP text content blocks are decoded back into structured JSON before agent
   routing and approval processing.
 - Python `unittest` coverage exercises API pagination/errors, tool-result

@@ -24,16 +24,48 @@ load_environment()
 TOOL_DIAGNOSTICS: dict[str, tuple[str, str]] = {
     "list_user_repositories": (
         "USE THIS WHEN the task requires repository inventory or exact counts "
-        "aggregated across repositories. Counts exclude pull requests. DO NOT USE "
-        "THIS WHEN issue details in one repository or conceptual text search is needed.",
-        "Describe visibility scope and whether exact open-issue aggregation is enabled.",
+        "aggregated across repositories. Use repository_name to resolve a named repo "
+        "without its owner; do not request issue counts unless the user asks for them. "
+        "Counts exclude pull requests. DO NOT USE THIS WHEN issue details in one "
+        "repository or conceptual text search is needed.",
+        "Describe visibility scope, repository_name filtering, and whether exact "
+        "open-issue aggregation is enabled.",
     ),
     "get_repository_issues": (
         "USE THIS WHEN the task requires a state/label-filtered issue list from one "
-        "owner/repository. Results exclude pull requests. DO NOT USE THIS WHEN an "
-        "all-repository aggregate or semantic search is required.",
+        "owner/repository. Interpret 'bug issues' as the exact 'bug' label when "
+        "appropriate, and combine state and label filters in one call. Results exclude "
+        "pull requests. DO NOT fetch an unfiltered list first when the user requested "
+        "a label filter. DO NOT USE THIS WHEN an all-repository aggregate or semantic "
+        "search is required.",
         "Require an exact owner/repository slug; state is open, closed, or all; "
         "labels are exact GitHub label names.",
+    ),
+    "get_recent_commits": (
+        "USE THIS WHEN the task asks about recent commits or code changes. If no "
+        "repository is named, scan the most recently pushed visible repositories "
+        "within repository_limit. Pass a bare repository name directly; no separate "
+        "repository listing is needed. DO NOT USE THIS WHEN issue/PR discussion text "
+        "or conceptual documentation search is requested.",
+        "repository_name is optional; limit is 1-20 commits; repository_limit is "
+        "1-20 repositories when no name is supplied.",
+    ),
+    "search_repository_discussions": (
+        "USE THIS WHEN the task asks for keywords or recent activity in issue and "
+        "pull-request discussion titles, bodies, or comments. Results are sorted by "
+        "updated time. Pass a bare repository name directly; no separate repository "
+        "listing is needed. DO NOT USE THIS WHEN commit history or conceptual RAG "
+        "search is requested.",
+        "Require repository_name (exact slug or unique visible name), a nonblank "
+        "query, and a limit from 1 to 50.",
+    ),
+    "search_github_content": (
+        "USE THIS WHEN the task asks to find an exact keyword or phrase across "
+        "visible repositories, files, READMEs, issues, or pull requests. Omit "
+        "repository_name to search all visible repositories. DO NOT USE THIS WHEN "
+        "the task asks for conceptual/symptom-based retrieval.",
+        "Require a nonblank query; repository_name is optional; search_in is all, "
+        "code, or discussions; limit is 1-50.",
     ),
     "semantic_search_github_context": (
         "USE THIS WHEN the question describes concepts, symptoms, or documentation "
@@ -119,22 +151,22 @@ EVALUATION_CASES: list[dict[str, Any]] = [
     ],
     *[
         _case(
-            "semantic_rag_lookup",
+            "repository_context_and_activity",
             prompt,
-            "semantic_search_github_context",
+            expected_tool,
             rubric,
         )
-        for prompt, rubric in [
-            ("Which issue discusses Qdrant connection resets on port 6333?", "Find semantically related repository context and cite its source."),
-            ("Where was the TLS handshake bug reported?", "Identify the relevant issue or repository from retrieved text."),
-            ("Find discussions of memory growth during long streaming sessions.", "Return matching issue or PR context with its source."),
-            ("Which project explains how to configure OAuth callback URLs?", "Search repository docs semantically and cite the source."),
-            ("Find bug reports about duplicate webhook deliveries.", "Retrieve semantically relevant issue descriptions."),
-            ("Where is the retry strategy for database connection failures documented?", "Search docs and issue text for the concept."),
-            ("Which issue reports latency spikes after enabling voice transcription?", "Find matching issue context; distinguish evidence from inference."),
-            ("Search for reports of stale cache values after deployment.", "Return semantic matches and sources."),
-            ("Which repository describes its data retention policy?", "Search README text and cite the matching repository."),
-            ("Find the report about an intermittent mobile login redirect loop.", "Return relevant issue context and source URLs."),
+        for prompt, expected_tool, rubric in [
+            ("Which issue discusses Qdrant connection resets on port 6333?", "semantic_search_github_context", "Find semantically related repository context and cite its source."),
+            ("Where was the TLS handshake bug reported?", "semantic_search_github_context", "Identify the relevant issue or repository from retrieved text."),
+            ("Find discussions of memory growth during long streaming sessions.", "semantic_search_github_context", "Return matching issue or PR context with its source."),
+            ("Which project explains how to configure OAuth callback URLs?", "semantic_search_github_context", "Search repository docs semantically and cite the source."),
+            ("Find bug reports about duplicate webhook deliveries.", "semantic_search_github_context", "Retrieve semantically relevant issue descriptions."),
+            ("Where is the retry strategy for database connection failures documented?", "semantic_search_github_context", "Search docs and issue text for the concept."),
+            ("Which issue reports latency spikes after enabling voice transcription?", "semantic_search_github_context", "Find matching issue context; distinguish evidence from inference."),
+            ("Find the exact term 'retry_after' across all my repositories.", "search_github_content", "Search files and discussions across all visible repositories and return matching paths or URLs."),
+            ("Tell me about recent commits in any repo.", "get_recent_commits", "Return recent commit messages and metadata, and disclose the bounded repository scan."),
+            ("Search issue or pull-request discussions for recent activity mentioning commits in mcpserver.", "search_repository_discussions", "Resolve the repository name and return recent matching discussions with source URLs."),
         ]
     ],
     *[

@@ -27,6 +27,9 @@ READ_ONLY_TOOLS = frozenset(
     {
         "list_user_repositories",
         "get_repository_issues",
+        "search_github_content",
+        "get_recent_commits",
+        "search_repository_discussions",
         "semantic_search_github_context",
     }
 )
@@ -34,6 +37,9 @@ MUTATING_TOOLS = frozenset({"create_github_issue", "add_issue_labels"})
 APPROVAL_TTL_SECONDS = 300
 Visibility = Literal["all", "public", "private"]
 IssueState = Literal["open", "closed", "all"]
+SearchScope = Literal["all", "code", "discussions"]
+SEARCH_REPOSITORY_BATCH_SIZE = 6
+TEXT_MATCH_ACCEPT = "application/vnd.github.text-match+json"
 
 
 def _error(
@@ -48,6 +54,62 @@ def _error(
 
 def _is_error(value: Any) -> bool:
     return isinstance(value, dict) and "error_code" in value
+
+
+async def _resolve_repository_name(
+    github: GitHubAPIWrapper, repository_name: str
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Resolve a visible repository by full slug, exact name, or unique partial name."""
+    if "/" in repository_name:
+        valid_slug = validate_repository_slug(repository_name)
+        if isinstance(valid_slug, dict):
+            return None, valid_slug
+        return valid_slug, None
+    if not repository_name.strip():
+        return None, _error(
+            "invalid_repository_name",
+            "Repository name cannot be blank.",
+            "Provide a repository name or exact owner/repository slug.",
+        )
+
+    repositories = await github.get_paginated(
+        "/user/repos", params={"sort": "pushed", "direction": "desc"}
+    )
+    if _is_error(repositories):
+        return None, repositories
+    search_name = repository_name.strip().casefold()
+    matches = [
+        repository
+        for repository in repositories
+        if str(repository.get("name", "")).casefold() == search_name
+    ]
+    if not matches:
+        matches = [
+            repository
+            for repository in repositories
+            if search_name in str(repository.get("name", "")).casefold()
+        ]
+    if len(matches) == 1:
+        full_name = str(matches[0].get("full_name", ""))
+        if full_name:
+            return full_name, None
+        return None, _error(
+            "invalid_github_response",
+            "GitHub returned a repository without its full_name.",
+            "Retry the request; if it persists, check GitHub API status.",
+        )
+    if len(matches) > 1:
+        return None, _error(
+            "ambiguous_repository_name",
+            f"Repository name '{repository_name}' matches multiple visible repositories.",
+            "Specify the exact owner/repository slug. Matches: "
+            + ", ".join(str(item.get("full_name", "")) for item in matches[:10]),
+        )
+    return None, _error(
+        "repository_not_found",
+        f"Repository '{repository_name}' is not visible to this token.",
+        "Call list_user_repositories and copy the exact full_name.",
+    )
 
 
 def _approval_fingerprint(action: str, arguments: dict[str, Any]) -> str:
@@ -138,24 +200,42 @@ async def list_user_repositories(
         Visibility,
         Field(description="Repository visibility filter: all, public, or private."),
     ] = "all",
+    repository_name: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Optional repository name or partial name to narrow the inventory "
+                "when the user identifies one repository without its owner."
+            )
+        ),
+    ] = None,
     include_open_issue_counts: Annotated[
         bool,
         Field(
             description=(
-                "Count open issues excluding pull requests for each repository. "
-                "Set false only when repository inventory without counts is needed."
+                "Count open issues excluding pull requests for every matching "
+                "repository. Set true only when the user asks for repository issue "
+                "counts or an aggregate; leave false for repository lookup."
             )
         ),
-    ] = True,
+    ] = False,
 ) -> dict[str, Any]:
-    """List repositories visible to the authenticated user and optional exact issue counts.
+    """List visible repositories, optionally narrowed by name and counted.
 
     USE THIS WHEN a request needs repository inventory or counts aggregated across
-    multiple repositories. Open issue counts exclude pull requests.
+    multiple repositories. If the user names one repository without its owner, use
+    repository_name to find its exact full_name; do not request issue counts unless
+    the user asks for counts.
     DO NOT USE THIS WHEN a request asks for issue details from one known repository
     (use get_repository_issues) or for conceptual text search (use
     semantic_search_github_context).
     """
+    if repository_name is not None and not repository_name.strip():
+        return _error(
+            "invalid_repository_name",
+            "Repository name cannot be blank.",
+            "Omit repository_name or provide a repository name.",
+        )
     async with GitHubAPIWrapper.from_env() as github:
         repositories = await github.get_paginated(
             "/user/repos",
@@ -168,20 +248,40 @@ async def list_user_repositories(
         if _is_error(repositories):
             return repositories
 
+        if repository_name:
+            search_name = repository_name.strip().casefold()
+            exact_matches = [
+                repository
+                for repository in repositories
+                if str(repository.get("name", "")).casefold() == search_name
+            ]
+            repositories = exact_matches or [
+                repository
+                for repository in repositories
+                if search_name in str(repository.get("name", "")).casefold()
+            ]
+
         results: list[dict[str, Any]] = []
         errors: list[dict[str, Any]] = []
         total_open_issues = 0
-        for repository in repositories:
+        semaphore = asyncio.Semaphore(5)
+
+        async def summarize_repository(
+            repository: dict[str, Any],
+        ) -> tuple[dict[str, Any], dict[str, Any] | None]:
             full_name = str(repository.get("full_name", ""))
             issue_count: int | None = None
             if include_open_issue_counts:
-                count = await _get_open_issue_count(github, full_name)
+                async with semaphore:
+                    count = await _get_open_issue_count(github, full_name)
                 if _is_error(count):
-                    errors.append({"repository": full_name, **count})
+                    error = {"repository": full_name, **count}
                 else:
                     issue_count = count
-                    total_open_issues += count
-            results.append(
+                    error = None
+            else:
+                error = None
+            return (
                 {
                     "full_name": full_name,
                     "visibility": "private"
@@ -190,8 +290,19 @@ async def list_user_repositories(
                     "default_branch": repository.get("default_branch"),
                     "open_issues_count": issue_count,
                     "html_url": repository.get("html_url"),
-                }
+                },
+                error,
             )
+
+        summaries = await asyncio.gather(
+            *(summarize_repository(repository) for repository in repositories)
+        )
+        for summary, error in summaries:
+            results.append(summary)
+            if error is not None:
+                errors.append(error)
+            elif summary["open_issues_count"] is not None:
+                total_open_issues += summary["open_issues_count"]
         return {
             "repositories": results,
             "repository_count": len(results),
@@ -267,6 +378,588 @@ async def get_repository_issues(
 
 
 @mcp.tool()
+async def search_github_content(
+    query: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=200,
+            description=(
+                "Exact keyword or phrase to find in files, issues, and pull requests."
+            ),
+        ),
+    ],
+    repository_name: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            max_length=200,
+            description=(
+                "Optional repository name or exact owner/repository slug. Omit to "
+                "search every repository visible to the connected GitHub token."
+            ),
+        ),
+    ] = None,
+    search_in: Annotated[
+        SearchScope,
+        Field(
+            description=(
+                "Search all searchable files and issue/PR discussions, or limit to "
+                "code files or discussions."
+            )
+        ),
+    ] = "all",
+    limit: Annotated[
+        int, Field(ge=1, le=50, description="Maximum combined matches to return.")
+    ] = 20,
+) -> dict[str, Any]:
+    """Find exact keywords across visible repositories without building a RAG index.
+
+    USE THIS WHEN a user asks to find, search for, or locate an exact word or phrase
+    across repositories, source files, READMEs, issues, or pull requests. Omit
+    repository_name to search all repositories visible to the connected GitHub token.
+    DO NOT USE THIS WHEN the user describes a concept or symptom without known search
+    terms; use semantic_search_github_context for that conceptual RAG query.
+    """
+    if not query.strip():
+        return _error(
+            "invalid_search_query",
+            "Search query cannot be blank.",
+            "Provide a keyword or short phrase to search for.",
+        )
+
+    async with GitHubAPIWrapper.from_env() as github:
+        if repository_name is None:
+            authenticated_user, _ = await github.request("GET", "/user")
+            if _is_error(authenticated_user):
+                return authenticated_user
+            if not isinstance(authenticated_user, dict) or not authenticated_user.get(
+                "login"
+            ):
+                return _error(
+                    "invalid_github_response",
+                    "GitHub did not return the authenticated user's login.",
+                    "Check the GitHub token and retry.",
+                )
+            current_login = str(authenticated_user["login"]).casefold()
+            repositories = await github.get_paginated(
+                "/user/repos",
+                params={
+                    "visibility": "all",
+                    "affiliation": "owner,collaborator,organization_member",
+                    "sort": "full_name",
+                },
+            )
+            if _is_error(repositories):
+                return repositories
+            scopes: set[str] = set()
+            for repository in repositories:
+                full_name = str(repository.get("full_name", "")).strip()
+                owner = repository.get("owner")
+                owner = owner if isinstance(owner, dict) else {}
+                owner_login = str(owner.get("login", "")).strip()
+                owner_type = str(owner.get("type", ""))
+                if owner_type.casefold() == "organization" and owner_login:
+                    scopes.add(f"org:{owner_login}")
+                elif owner_login and owner_login.casefold() == current_login:
+                    scopes.add(f"user:{owner_login}")
+                elif full_name:
+                    scopes.add(f"repo:{full_name}")
+        else:
+            resolved_repository, error = await _resolve_repository_name(
+                github, repository_name
+            )
+            if error:
+                return error
+            if resolved_repository is None:
+                return _error(
+                    "repository_not_found",
+                    f"Repository '{repository_name}' could not be resolved.",
+                    "Call list_user_repositories and copy the exact full_name.",
+                )
+            repositories = [{"full_name": resolved_repository}]
+            scopes = {f"repo:{resolved_repository}"}
+
+        repository_names = sorted(
+            {
+                str(repository.get("full_name", "")).strip()
+                for repository in repositories
+                if str(repository.get("full_name", "")).strip()
+            },
+            key=str.casefold,
+        )
+        if not repository_names or not scopes:
+            return {
+                "query": query.strip(),
+                "scope": search_in,
+                "repositories_searched": 0,
+                "matches": [],
+                "total_code_matches": 0,
+                "total_discussion_matches": 0,
+                "total_readme_matches": 0,
+                "incomplete_results": False,
+                "completeness": "complete",
+                "warnings": [],
+                "errors": [],
+            }
+
+        search_jobs: list[tuple[str, str, list[str]]] = []
+        if search_in in {"all", "code"}:
+            search_jobs.extend(
+                ("code", "/search/code", [scope])
+                for scope in sorted(scopes, key=str.casefold)
+            )
+        if search_in in {"all", "discussions"}:
+            discussion_scopes = sorted(scopes, key=str.casefold)
+            for index in range(
+                0, len(discussion_scopes), SEARCH_REPOSITORY_BATCH_SIZE
+            ):
+                search_jobs.append(
+                    (
+                        "discussions",
+                        "/search/issues",
+                        discussion_scopes[
+                            index : index + SEARCH_REPOSITORY_BATCH_SIZE
+                        ],
+                    )
+                )
+
+        semaphore = asyncio.Semaphore(3)
+
+        async def search_readme(
+            repository: dict[str, Any],
+        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+            full_name = str(repository.get("full_name", ""))
+            async with semaphore:
+                payload, _ = await github.request(
+                    "GET", github.repository_path(full_name, "readme")
+                )
+            if _is_error(payload):
+                if payload["error_code"] == "github_http_404":
+                    return None, None
+                return None, {"repository": full_name, **payload}
+            if not isinstance(payload, dict) or not isinstance(
+                payload.get("content"), str
+            ):
+                return None, {
+                    "repository": full_name,
+                    **_error(
+                        "invalid_readme_response",
+                        "GitHub returned malformed README content.",
+                        "Retry the request; if it persists, check GitHub API status.",
+                    ),
+                }
+            try:
+                encoded_content = "".join(payload["content"].split())
+                content = base64.b64decode(
+                    encoded_content, validate=True
+                ).decode("utf-8", errors="replace")
+            except (ValueError, TypeError):
+                return None, {
+                    "repository": full_name,
+                    **_error(
+                        "invalid_readme_response",
+                        "GitHub returned invalid base64 README content.",
+                        "Retry the request; if it persists, check GitHub API status.",
+                    ),
+                }
+            normalized_content = content.casefold()
+            normalized_query = query.strip().casefold()
+            snippets: list[str] = []
+            offset = 0
+            while len(snippets) < 3:
+                position = normalized_content.find(normalized_query, offset)
+                if position < 0:
+                    break
+                start = max(0, position - 100)
+                end = min(len(content), position + len(query) + 100)
+                snippets.append(" ".join(content[start:end].split()))
+                offset = position + len(normalized_query)
+            if not snippets:
+                return None, None
+            return (
+                {
+                    "type": "readme",
+                    "repository": full_name,
+                    "path": payload.get("path", "README"),
+                    "html_url": payload.get("html_url"),
+                    "snippets": snippets,
+                },
+                None,
+            )
+
+        async def search_batch(
+            kind: str, endpoint: str, repository_batch: list[str]
+        ) -> tuple[str, list[str], dict[str, Any] | None]:
+            repository_scope = " OR ".join(repository_batch)
+            scope_query = (
+                f"({repository_scope})"
+                if len(repository_batch) > 1
+                else repository_scope
+            )
+            search_query = (
+                f'{json.dumps(query.strip(), ensure_ascii=True)} {scope_query}'
+            )
+            params: dict[str, str | int] = {"q": search_query, "per_page": limit}
+            if kind == "discussions":
+                params.update({"sort": "updated", "order": "desc"})
+            async with semaphore:
+                payload, _ = await github.request(
+                    "GET",
+                    endpoint,
+                    params=params,
+                    headers={"Accept": TEXT_MATCH_ACCEPT},
+                )
+            if _is_error(payload):
+                return kind, repository_batch, payload
+            if not isinstance(payload, dict) or not isinstance(
+                payload.get("items"), list
+            ):
+                return (
+                    kind,
+                    repository_batch,
+                    _error(
+                        "invalid_github_response",
+                        f"GitHub returned malformed {kind} search results.",
+                        "Retry the request; if it persists, check GitHub API status.",
+                    ),
+                )
+            return kind, repository_batch, payload
+
+        search_task = asyncio.gather(
+            *(
+                search_batch(kind, endpoint, scope_batch)
+                for kind, endpoint, scope_batch in search_jobs
+            )
+        )
+        readme_task = (
+            asyncio.gather(*(search_readme(repository) for repository in repositories))
+            if search_in in {"all", "code"}
+            else asyncio.sleep(0, result=[])
+        )
+        responses, readme_responses = await asyncio.gather(search_task, readme_task)
+
+    errors: list[dict[str, Any]] = []
+    matches: list[dict[str, Any]] = []
+    total_code_matches = 0
+    total_discussion_matches = 0
+    total_readme_matches = 0
+    incomplete_results = False
+    for kind, repository_batch, payload in responses:
+        if _is_error(payload):
+            errors.append(
+                {
+                    "search_type": kind,
+                    "repositories": repository_batch,
+                    **payload,
+                }
+            )
+            continue
+        if payload is None:
+            continue
+        if kind == "code":
+            total_code_matches += int(payload.get("total_count", 0))
+        else:
+            total_discussion_matches += int(payload.get("total_count", 0))
+        incomplete_results = incomplete_results or bool(
+            payload.get("incomplete_results", False)
+        )
+        for item in payload["items"]:
+            if not isinstance(item, dict):
+                continue
+            repository = item.get("repository")
+            repository = repository if isinstance(repository, dict) else {}
+            text_matches = item.get("text_matches")
+            snippets = [
+                str(text_match.get("fragment", ""))[:1200]
+                for text_match in (text_matches or [])
+                if isinstance(text_match, dict) and text_match.get("fragment")
+            ]
+            if kind == "code":
+                matches.append(
+                    {
+                        "type": "file",
+                        "repository": repository.get("full_name"),
+                        "path": item.get("path"),
+                        "html_url": item.get("html_url"),
+                        "snippets": snippets[:3],
+                    }
+                )
+            else:
+                matches.append(
+                    {
+                        "type": "pull_request"
+                        if "pull_request" in item
+                        else "issue",
+                        "repository": repository.get("full_name"),
+                        "number": item.get("number"),
+                        "title": item.get("title"),
+                        "state": item.get("state"),
+                        "updated_at": item.get("updated_at"),
+                        "html_url": item.get("html_url"),
+                        "snippets": snippets[:3],
+                        "body_excerpt": str(item.get("body") or "")[:1200],
+                    }
+                )
+    for readme_match, error in readme_responses:
+        if error is not None:
+            errors.append({"search_type": "readme", **error})
+        elif readme_match is not None:
+            matches.append(readme_match)
+            total_readme_matches += 1
+    matches.sort(
+        key=lambda item: (
+            0 if item["type"] == "file" else 1,
+            str(item.get("repository") or "").casefold(),
+            str(item.get("path") or item.get("title") or "").casefold(),
+        )
+    )
+    return {
+        "query": query.strip(),
+        "scope": search_in,
+        "repositories_searched": len(repository_names),
+        "total_code_matches": total_code_matches,
+        "total_discussion_matches": total_discussion_matches,
+        "total_readme_matches": total_readme_matches,
+        "matches": matches[:limit],
+        "incomplete_results": incomplete_results,
+        "completeness": "incomplete" if incomplete_results else "complete",
+        "warnings": (
+            [
+                "GitHub marked one or more search results incomplete; zero results "
+                "cannot be treated as proof that no matches exist."
+            ]
+            if incomplete_results
+            else []
+        ),
+        "errors": errors,
+    }
+
+
+@mcp.tool()
+async def get_recent_commits(
+    repository_name: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            max_length=200,
+            description=(
+                "Optional repository name or exact owner/repository slug. Omit to "
+                "search the most recently pushed visible repositories."
+            ),
+        ),
+    ] = None,
+    limit: Annotated[
+        int, Field(ge=1, le=20, description="Maximum number of commits to return.")
+    ] = 10,
+    repository_limit: Annotated[
+        int,
+        Field(
+            ge=1,
+            le=20,
+            description=(
+                "Maximum number of recently pushed repositories to scan when no "
+                "repository_name is specified."
+            ),
+        ),
+    ] = 10,
+) -> dict[str, Any]:
+    """Return recent commit messages and metadata from one or several visible repos.
+
+    USE THIS WHEN a user asks about recent commits, commit history, or recent code
+    changes. Pass a bare repository name directly; this tool resolves it without
+    a separate repository-list call.
+    Without a repository name, scan up to repository_limit repositories ordered by
+    most recently pushed and return the newest commits across that bounded set.
+    DO NOT USE THIS WHEN the user asks for issue or pull-request discussion text
+    (use search_repository_discussions) or a conceptual explanation from repository
+    documentation (use semantic_search_github_context).
+    """
+    async with GitHubAPIWrapper.from_env() as github:
+        if repository_name is not None:
+            repository, error = await _resolve_repository_name(
+                github, repository_name
+            )
+            if error:
+                return error
+            if repository is None:
+                return _error(
+                    "repository_not_found",
+                    f"Repository '{repository_name}' could not be resolved.",
+                    "Call list_user_repositories and copy the exact full_name.",
+                )
+            repositories = [{"full_name": repository}]
+            omitted_repositories = 0
+        else:
+            repositories = await github.get_paginated(
+                "/user/repos",
+                params={"sort": "pushed", "direction": "desc"},
+            )
+            if _is_error(repositories):
+                return repositories
+            omitted_repositories = max(0, len(repositories) - repository_limit)
+            repositories = repositories[:repository_limit]
+
+        semaphore = asyncio.Semaphore(5)
+
+        async def fetch_commits(
+            repository: dict[str, Any],
+        ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+            full_name = str(repository.get("full_name", ""))
+            async with semaphore:
+                payload, _ = await github.request(
+                    "GET",
+                    github.repository_path(full_name, "commits"),
+                    params={"per_page": limit},
+                )
+            if _is_error(payload):
+                return [], {"repository": full_name, **payload}
+            if not isinstance(payload, list) or any(
+                not isinstance(item, dict) for item in payload
+            ):
+                return [], {
+                    "repository": full_name,
+                    **_error(
+                        "invalid_github_response",
+                        "GitHub returned malformed commit data.",
+                        "Retry the request; if it persists, check GitHub API status.",
+                    ),
+                }
+
+            commits: list[dict[str, Any]] = []
+            for item in payload:
+                commit = item.get("commit")
+                if not isinstance(commit, dict):
+                    continue
+                author = commit.get("author")
+                committer = commit.get("committer")
+                author = author if isinstance(author, dict) else {}
+                committer = committer if isinstance(committer, dict) else {}
+                commits.append(
+                    {
+                        "repository": full_name,
+                        "sha": item.get("sha"),
+                        "message": str(commit.get("message", ""))[:1000],
+                        "author": author.get("name"),
+                        "date": committer.get("date") or author.get("date"),
+                        "html_url": item.get("html_url"),
+                    }
+                )
+            return commits, None
+
+        responses = await asyncio.gather(
+            *(fetch_commits(repository) for repository in repositories)
+        )
+
+    commits = [commit for items, _ in responses for commit in items]
+    commits.sort(key=lambda commit: str(commit.get("date") or ""), reverse=True)
+    errors = [error for _, error in responses if error is not None]
+    return {
+        "scope": (
+            "one_repository"
+            if repository_name is not None
+            else "most_recently_pushed_visible_repositories"
+        ),
+        "repositories_checked": len(repositories),
+        "repositories_omitted": omitted_repositories,
+        "commits": commits[:limit],
+        "errors": errors,
+    }
+
+
+@mcp.tool()
+async def search_repository_discussions(
+    repository_name: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=200,
+            description="Repository name or exact owner/repository slug.",
+        ),
+    ],
+    query: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=200,
+            description=(
+                "Keyword or short phrase to find in issue and pull-request titles, "
+                "bodies, or comments."
+            ),
+        ),
+    ],
+    limit: Annotated[
+        int, Field(ge=1, le=50, description="Maximum number of updated matches.")
+    ] = 10,
+) -> dict[str, Any]:
+    """Find recent issue and pull-request discussions matching text in one repo.
+
+    USE THIS WHEN a user asks to find keywords or recent activity in issue or
+    pull-request discussions, including mentions of commits. Search is ordered by
+    most recently updated and matches title, body, and comments. A bare repository
+    name is resolved internally; do not list repositories first.
+    DO NOT USE THIS WHEN the user asks for commit history (use get_recent_commits),
+    exact issue-state or label filtering (use get_repository_issues), or a conceptual
+    repository-document search (use semantic_search_github_context).
+    """
+    if not query.strip():
+        return _error(
+            "invalid_search_query",
+            "Discussion search query cannot be blank.",
+            "Provide a keyword or short phrase to search for.",
+        )
+    async with GitHubAPIWrapper.from_env() as github:
+        repository, error = await _resolve_repository_name(github, repository_name)
+        if error:
+            return error
+        search_phrase = json.dumps(query.strip(), ensure_ascii=True)
+        payload, _ = await github.request(
+            "GET",
+            "/search/issues",
+            params={
+                "q": (
+                    f"{search_phrase} repo:{repository} "
+                    "in:title,body,comments"
+                ),
+                "sort": "updated",
+                "order": "desc",
+                "per_page": limit,
+            },
+        )
+    if _is_error(payload):
+        return payload
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        return _error(
+            "invalid_github_response",
+            "GitHub returned malformed discussion search results.",
+            "Retry the request; if it persists, check GitHub API status.",
+        )
+    matches = []
+    for item in payload["items"]:
+        if not isinstance(item, dict):
+            continue
+        body = str(item.get("body") or "")
+        matches.append(
+            {
+                "number": item.get("number"),
+                "title": item.get("title"),
+                "state": item.get("state"),
+                "is_pull_request": "pull_request" in item,
+                "updated_at": item.get("updated_at"),
+                "html_url": item.get("html_url"),
+                "body_excerpt": body[:2000],
+            }
+        )
+    return {
+        "repository": repository,
+        "query": query.strip(),
+        "total_count": payload.get("total_count", len(matches)),
+        "incomplete_results": payload.get("incomplete_results", False),
+        "discussions": matches,
+    }
+
+
+@mcp.tool()
 async def semantic_search_github_context(
     query: Annotated[
         str, Field(min_length=3, max_length=1000, description="Concept or phrase to search.")
@@ -283,11 +976,13 @@ async def semantic_search_github_context(
         int, Field(ge=1, le=20, description="Number of matching context chunks (1-20).")
     ] = 5,
 ) -> dict[str, Any]:
-    """Search issue, pull-request, and README text by meaning, not exact labels.
+    """Search issue, pull-request, and README text by concepts and symptoms.
 
     USE THIS WHEN a question describes a bug, behavior, or concept in repository text.
-    DO NOT USE THIS WHEN an exact issue count, state filter, or known issue list is
-    requested; use list_user_repositories or get_repository_issues instead.
+    DO NOT USE THIS WHEN an exact keyword or phrase across repositories is requested;
+    use search_github_content. Do not use this for issue state filters or commit
+    history. This tool refreshes repository text and builds embeddings on demand, so
+    do not call it repeatedly within one request.
     """
     if repo_filter:
         valid_slug = validate_repository_slug(repo_filter)

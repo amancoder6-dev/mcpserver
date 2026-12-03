@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import tempfile
@@ -13,8 +14,15 @@ from mcpserver.agent_graph import GitHubAgent, _configure_console_encoding
 from mcpserver.eval_benchmark import EVALUATION_CASES, render_report, summarize_report
 from mcpserver.github_client import GitHubAPIWrapper
 from mcpserver.guardrails import screen_user_input
-from mcpserver.mcp_github_server import _consume_approval, _create_approval
-from mcpserver.observability import _redact
+from mcpserver.mcp_github_server import (
+    _consume_approval,
+    _create_approval,
+    get_recent_commits,
+    list_user_repositories,
+    search_github_content,
+    search_repository_discussions,
+)
+from mcpserver.observability import RequestTrace, _redact
 from mcpserver.web_app import create_app
 
 
@@ -186,6 +194,213 @@ class AgentGraphTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(trace["final_result"], "Request cancelled.")
         self.assertNotIn(thread_id, agent._traces)
+
+    async def test_tool_timeout_is_reported_in_trace(self):
+        class SlowTool:
+            async def ainvoke(self, arguments):
+                await asyncio.Event().wait()
+
+        agent = GitHubAgent()
+        self.addAsyncCleanup(agent.aclose)
+        agent._tools["slow_tool"] = SlowTool()
+        trace = RequestTrace("run slow tool")
+        with patch("mcpserver.agent_graph.TOOL_EXECUTION_TIMEOUT_SECONDS", 0.01):
+            result = await agent._invoke_tool("slow_tool", {}, trace)
+
+        self.assertEqual(result["error_code"], "tool_execution_timeout")
+        self.assertIn("timed out", result["reason"])
+        self.assertTrue(trace.tool_calls[0]["failed"])
+
+    async def test_structured_tool_errors_are_marked_failed(self):
+        class ErrorTool:
+            async def ainvoke(self, arguments):
+                return {
+                    "error_code": "github_http_404",
+                    "reason": "Repository not found.",
+                }
+
+        agent = GitHubAgent()
+        self.addAsyncCleanup(agent.aclose)
+        agent._tools["error_tool"] = ErrorTool()
+        trace = RequestTrace("run failing tool")
+
+        result = await agent._invoke_tool("error_tool", {}, trace)
+
+        self.assertEqual(result["error_code"], "github_http_404")
+        self.assertTrue(trace.tool_calls[0]["failed"])
+
+    async def test_repeated_discussion_search_is_suppressed_and_finalized(self):
+        class DiscussionSearchTool:
+            name = "search_repository_discussions"
+
+            def __init__(self):
+                self.calls = 0
+
+            async def ainvoke(self, arguments):
+                self.calls += 1
+                return {
+                    "repository": "octo/api",
+                    "query": arguments["query"],
+                    "total_count": 0,
+                    "discussions": [],
+                }
+
+        tool = DiscussionSearchTool()
+        search_call = {
+            "name": tool.name,
+            "args": {
+                "repository_name": "octo/api",
+                "query": "commits",
+            },
+            "id": "search-call",
+            "type": "tool_call",
+        }
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {"OBSERVABILITY_LOG_PATH": os.path.join(temp_dir, "trace.jsonl")},
+        ):
+            agent = await self._make_agent(
+                tool,
+                [
+                    AIMessage(content="", tool_calls=[search_call]),
+                    AIMessage(content="", tool_calls=[{**search_call, "id": "retry"}]),
+                ],
+            )
+            result = await agent.process_request(
+                "Search issue discussions for commits in octo/api."
+            )
+
+        self.assertEqual(tool.calls, 1)
+        self.assertIn("No issue or pull-request discussions", result["answer"])
+        self.assertEqual(len(result["trace"]["tool_calls"]), 2)
+        self.assertFalse(result["trace"]["tool_calls"][1]["failed"])
+
+    async def test_repeated_exact_search_is_suppressed_and_reports_incomplete_results(self):
+        class ExactSearchTool:
+            name = "search_github_content"
+
+            def __init__(self):
+                self.calls = 0
+
+            async def ainvoke(self, arguments):
+                self.calls += 1
+                return {
+                    "query": arguments["query"],
+                    "repositories_searched": 4,
+                    "matches": [],
+                    "incomplete_results": True,
+                }
+
+        tool = ExactSearchTool()
+        search_call = {
+            "name": tool.name,
+            "args": {"query": "needle"},
+            "id": "search-call",
+            "type": "tool_call",
+        }
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {"OBSERVABILITY_LOG_PATH": os.path.join(temp_dir, "trace.jsonl")},
+        ):
+            agent = await self._make_agent(
+                tool,
+                [
+                    AIMessage(content="", tool_calls=[search_call]),
+                    AIMessage(content="", tool_calls=[{**search_call, "id": "retry"}]),
+                ],
+            )
+            result = await agent.process_request("Find needle across my repositories.")
+
+        self.assertEqual(tool.calls, 1)
+        self.assertIn("does not confirm that no matches exist", result["answer"])
+        self.assertEqual(len(result["trace"]["tool_calls"]), 2)
+
+    async def test_request_timeout_returns_clear_error_and_cleans_up(self):
+        class SlowModel:
+            def bind_tools(self, tools):
+                return self
+
+            async def ainvoke(self, messages):
+                await asyncio.Event().wait()
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {"OBSERVABILITY_LOG_PATH": os.path.join(temp_dir, "trace.jsonl")},
+        ), patch("mcpserver.agent_graph.AGENT_REQUEST_TIMEOUT_SECONDS", 0.01):
+            agent = GitHubAgent()
+            self.addAsyncCleanup(agent.aclose)
+            agent.llm = SlowModel()
+
+            async def get_tools():
+                return [FakeTool("list_user_repositories")]
+
+            agent.mcp_client.get_tools = get_tools
+            result = await agent.process_request("List my repositories.")
+
+        self.assertIn("within 0.01 seconds", result["answer"])
+        self.assertNotIn(result["thread_id"], agent._traces)
+        self.assertEqual(
+            agent._graph.get_state(
+                {"configurable": {"thread_id": result["thread_id"]}}
+            ).values,
+            {},
+        )
+
+    async def test_initialization_timeout_is_reported(self):
+        agent = GitHubAgent()
+        self.addAsyncCleanup(agent.aclose)
+
+        async def slow_initialize():
+            await asyncio.Event().wait()
+
+        agent.initialize = slow_initialize
+        with patch("mcpserver.agent_graph.AGENT_REQUEST_TIMEOUT_SECONDS", 0.01):
+            result = await agent.process_request("List my repositories.")
+
+        self.assertIn("within 0.01 seconds", result["answer"])
+        self.assertIsNone(agent._graph)
+
+    async def test_graph_recursion_limit_returns_clear_error_and_cleans_up(self):
+        class RepeatingLLM:
+            def __init__(self):
+                self.calls = 0
+
+            def bind_tools(self, tools):
+                return self
+
+            async def ainvoke(self, messages):
+                self.calls += 1
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "list_user_repositories",
+                            "args": {},
+                            "id": f"repeat-{self.calls}",
+                            "type": "tool_call",
+                        }
+                    ],
+                )
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {"OBSERVABILITY_LOG_PATH": os.path.join(temp_dir, "trace.jsonl")},
+        ):
+            agent = GitHubAgent()
+            self.addAsyncCleanup(agent.aclose)
+            agent.llm = RepeatingLLM()
+
+            async def get_tools():
+                return [FakeTool("list_user_repositories")]
+
+            agent.mcp_client.get_tools = get_tools
+            result = await agent.process_request("List my repositories.")
+
+        self.assertIn("allowed number of steps", result["answer"])
+        self.assertNotIn(result["thread_id"], agent._traces)
+        self.assertEqual(agent._graph.get_state(
+            {"configurable": {"thread_id": result["thread_id"]}}
+        ).values, {})
 
     async def _make_agent(self, tool, responses):
         agent = GitHubAgent()
@@ -530,7 +745,342 @@ class WebAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.text, "# Evaluation report")
 
 
+class GitHubMCPToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_exact_search_batches_all_visible_repositories_and_returns_snippets(self):
+        class FakeGitHub:
+            def __init__(self):
+                self.requests = []
+
+            @staticmethod
+            def repository_path(repo_full_name, suffix=""):
+                return GitHubAPIWrapper.repository_path(repo_full_name, suffix)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return None
+
+            async def get_paginated(self, path, *, params):
+                return [
+                    {
+                        "full_name": f"octo/repo-{index}",
+                        "owner": {
+                            "login": f"owner-{index}",
+                            "type": "User",
+                        },
+                    }
+                    for index in range(7)
+                ]
+
+            async def request(self, method, path, *, params=None, headers=None):
+                if path == "/user":
+                    return {"login": "octo"}, httpx.Headers()
+                if path.endswith("/readme"):
+                    repository = path.split("/")[-2]
+                    content = (
+                        "A retry_after value is configured."
+                        if repository == "repo-0"
+                        else "No matching term in this README."
+                    )
+                    encoded_content = base64.b64encode(
+                        content.encode()
+                    ).decode()
+                    return (
+                        {
+                            "path": "README.md",
+                            "html_url": f"https://github.com/octo/{repository}/blob/main/README.md",
+                            "content": "\n".join(
+                                encoded_content[index : index + 20]
+                                for index in range(0, len(encoded_content), 20)
+                            ),
+                        },
+                        httpx.Headers(),
+                    )
+                self.requests.append((path, params, headers))
+                first_repository = params["q"].split("repo:", 1)[1].split()[0]
+                repository = {"full_name": first_repository}
+                if path == "/search/code":
+                    item = {
+                        "repository": repository,
+                        "path": "src/config.py",
+                        "html_url": f"https://github.com/{first_repository}/blob/main/src/config.py",
+                        "text_matches": [{"fragment": "retry_after = 5"}],
+                    }
+                else:
+                    item = {
+                        "repository": repository,
+                        "number": 7,
+                        "title": "Retry behavior",
+                        "state": "open",
+                        "html_url": f"https://github.com/{first_repository}/issues/7",
+                        "text_matches": [{"fragment": "retry_after is configured here"}],
+                    }
+                return (
+                    {
+                        "total_count": 1,
+                        "incomplete_results": False,
+                        "items": [item],
+                    },
+                    httpx.Headers(),
+                )
+
+        fake_github = FakeGitHub()
+        with patch(
+            "mcpserver.mcp_github_server.GitHubAPIWrapper.from_env",
+            return_value=fake_github,
+        ):
+            result = await search_github_content("retry_after", limit=10)
+
+        self.assertEqual(result["repositories_searched"], 7)
+        self.assertEqual(result["total_code_matches"], 7)
+        self.assertEqual(result["total_discussion_matches"], 2)
+        self.assertEqual(result["total_readme_matches"], 1)
+        self.assertEqual(len(result["matches"]), 10)
+        self.assertEqual(
+            {match["type"] for match in result["matches"]},
+            {"file", "issue", "readme"},
+        )
+        self.assertEqual(len(fake_github.requests), 9)
+        self.assertTrue(
+            all(
+                headers["Accept"] == "application/vnd.github.text-match+json"
+                for _, _, headers in fake_github.requests
+            )
+        )
+        for repository_index in range(7):
+            self.assertTrue(
+                any(
+                    f"octo/repo-{repository_index}" in params["q"]
+                    for _, params, _ in fake_github.requests
+                )
+            )
+
+    async def test_recent_commits_are_sorted_across_a_bounded_repository_scan(self):
+        class FakeGitHub:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return None
+
+            async def get_paginated(self, path, *, params):
+                self.repo_params = params
+                return [
+                    {"full_name": "octo/first"},
+                    {"full_name": "octo/second"},
+                    {"full_name": "octo/omitted"},
+                ]
+
+            @staticmethod
+            def repository_path(repo_full_name, suffix=""):
+                return GitHubAPIWrapper.repository_path(repo_full_name, suffix)
+
+            async def request(self, method, path, *, params):
+                repository = path.split("/")[3]
+                date = {
+                    "first": "2026-12-01T10:00:00Z",
+                    "second": "2026-12-02T10:00:00Z",
+                }[repository]
+                return (
+                    [
+                        {
+                            "sha": repository,
+                            "commit": {
+                                "message": f"Update {repository}",
+                                "author": {"name": "Developer", "date": date},
+                            },
+                            "html_url": f"https://github.com/octo/{repository}/commit/{repository}",
+                        }
+                    ],
+                    httpx.Headers(),
+                )
+
+        fake_github = FakeGitHub()
+        with patch(
+            "mcpserver.mcp_github_server.GitHubAPIWrapper.from_env",
+            return_value=fake_github,
+        ):
+            result = await get_recent_commits(limit=2, repository_limit=2)
+
+        self.assertEqual(fake_github.repo_params["sort"], "pushed")
+        self.assertEqual(result["repositories_checked"], 2)
+        self.assertEqual(result["repositories_omitted"], 1)
+        self.assertEqual(
+            [commit["repository"] for commit in result["commits"]],
+            ["octo/second", "octo/first"],
+        )
+
+    async def test_discussion_search_resolves_repo_name_and_uses_updated_search(self):
+        class FakeGitHub:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return None
+
+            async def get_paginated(self, path, *, params):
+                return [
+                    {
+                        "name": "mcpserver",
+                        "full_name": "amancoder6-dev/mcpserver",
+                    }
+                ]
+
+            async def request(self, method, path, *, params):
+                self.requested = (method, path, params)
+                return (
+                    {
+                        "total_count": 1,
+                        "incomplete_results": False,
+                        "items": [
+                            {
+                                "number": 12,
+                                "title": "Commit integration discussion",
+                                "state": "open",
+                                "updated_at": "2026-12-02T10:00:00Z",
+                                "html_url": "https://github.com/amancoder6-dev/mcpserver/issues/12",
+                                "body": "The release includes several commits.",
+                            }
+                        ],
+                    },
+                    httpx.Headers(),
+                )
+
+        fake_github = FakeGitHub()
+        with patch(
+            "mcpserver.mcp_github_server.GitHubAPIWrapper.from_env",
+            return_value=fake_github,
+        ):
+            result = await search_repository_discussions(
+                repository_name="mcpserver", query="commits"
+            )
+
+        method, path, params = fake_github.requested
+        self.assertEqual((method, path), ("GET", "/search/issues"))
+        self.assertIn("repo:amancoder6-dev/mcpserver", params["q"])
+        self.assertIn("in:title,body,comments", params["q"])
+        self.assertEqual(params["sort"], "updated")
+        self.assertEqual(result["repository"], "amancoder6-dev/mcpserver")
+        self.assertEqual(result["discussions"][0]["number"], 12)
+
+    async def test_repository_name_lookup_skips_unrequested_issue_counts(self):
+        class FakeGitHub:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return None
+
+            async def get_paginated(self, path, *, params):
+                return [
+                    {
+                        "name": "mcpserver",
+                        "full_name": "amancoder6-dev/mcpserver",
+                        "private": True,
+                        "default_branch": "main",
+                        "html_url": "https://github.com/amancoder6-dev/mcpserver",
+                    },
+                    {
+                        "name": "mcpserver-tools",
+                        "full_name": "amancoder6-dev/mcpserver-tools",
+                    },
+                ]
+
+        with (
+            patch(
+                "mcpserver.mcp_github_server.GitHubAPIWrapper.from_env",
+                return_value=FakeGitHub(),
+            ),
+            patch(
+                "mcpserver.mcp_github_server._get_open_issue_count",
+                new_callable=AsyncMock,
+            ) as count_issues,
+        ):
+            result = await list_user_repositories(repository_name="MCPserver")
+
+        self.assertEqual(result["repository_count"], 1)
+        self.assertEqual(
+            result["repositories"][0]["full_name"],
+            "amancoder6-dev/mcpserver",
+        )
+        self.assertIsNone(result["repositories"][0]["open_issues_count"])
+        count_issues.assert_not_awaited()
+
+    async def test_requested_issue_counts_use_bounded_concurrency(self):
+        class FakeGitHub:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return None
+
+            async def get_paginated(self, path, *, params):
+                return [
+                    {
+                        "name": f"repo-{index}",
+                        "full_name": f"octo/repo-{index}",
+                    }
+                    for index in range(12)
+                ]
+
+        active = 0
+        maximum_active = 0
+
+        async def count_issues(github, full_name):
+            nonlocal active, maximum_active
+            active += 1
+            maximum_active = max(maximum_active, active)
+            await asyncio.sleep(0.001)
+            active -= 1
+            return 2
+
+        with (
+            patch(
+                "mcpserver.mcp_github_server.GitHubAPIWrapper.from_env",
+                return_value=FakeGitHub(),
+            ),
+            patch(
+                "mcpserver.mcp_github_server._get_open_issue_count",
+                new=count_issues,
+            ),
+        ):
+            result = await list_user_repositories(include_open_issue_counts=True)
+
+        self.assertEqual(result["total_open_issues"], 24)
+        self.assertTrue(result["counts_complete"])
+        self.assertLessEqual(maximum_active, 5)
+        self.assertGreater(maximum_active, 1)
+
+
 class GitHubAPIWrapperTests(unittest.IsolatedAsyncioTestCase):
+    async def test_per_request_headers_override_default_accept(self):
+        requests = []
+
+        async def handler(request):
+            requests.append(request)
+            return httpx.Response(200, json={"items": []})
+
+        client = httpx.AsyncClient(
+            base_url="https://api.github.test",
+            transport=httpx.MockTransport(handler),
+        )
+        wrapper = GitHubAPIWrapper("test-token", client=client)
+        try:
+            await wrapper.request(
+                "GET",
+                "/search/code",
+                params={"q": "needle"},
+                headers={"Accept": "application/vnd.github.text-match+json"},
+            )
+        finally:
+            await client.aclose()
+
+        self.assertEqual(
+            requests[0].headers["accept"],
+            "application/vnd.github.text-match+json",
+        )
+
     async def test_pagination_fetches_every_page(self):
         requests = []
 
