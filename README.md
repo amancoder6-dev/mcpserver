@@ -33,7 +33,8 @@ flowchart LR
 ```
 
 For component details, request lifecycles, trust boundaries, and quality checks,
-see [Architecture and workflow](docs/architecture.md).
+see [Architecture and workflow](docs/architecture.md) and
+[Technical decisions](decisions.md).
 
 ## What it can do
 
