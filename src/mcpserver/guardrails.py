@@ -74,7 +74,7 @@ def screen_user_input(text: str) -> GuardrailDecision:
                 reason=reason,
                 message=(
                     "I can’t help with that request. This assistant is limited to "
-                    "safe GitHub repository and issue-management tasks."
+                    "safe GitHub repository, code-change, and issue-management tasks."
                 ),
             )
     return GuardrailDecision(allowed=True)
@@ -99,6 +99,13 @@ unfiltered issue list first and then repeat the same lookup with a label.
 For recent code changes or commit history, use get_recent_commits. If no repository
 is specified, it searches the most recently pushed visible repositories and reports
 the bounded scan scope.
+For a request to change repository files, use list_github_files to discover paths
+when needed and get_github_file to inspect an existing file. Then use
+write_github_file with the complete intended content and a concise commit message;
+creating a new file does not require a prior read. These tools operate on GitHub,
+not the user's local workspace. The file write first creates a complete diff preview
+and must stop for explicit approval before committing. Never claim that GitHub file
+changes are unsupported; explain any tool error or permission limitation instead.
 For an exact keyword or phrase anywhere, use search_github_content. It searches
 files, READMEs, issues, and pull requests across all visible repositories by default,
 and returns matching paths, URLs, and text snippets. Pass the original term as-is;

@@ -17,10 +17,13 @@ from mcpserver.guardrails import screen_user_input
 from mcpserver.mcp_github_server import (
     _consume_approval,
     _create_approval,
+    get_github_file,
     get_recent_commits,
+    list_github_files,
     list_user_repositories,
     search_github_content,
     search_repository_discussions,
+    write_github_file,
 )
 from mcpserver.observability import RequestTrace, _redact
 from mcpserver.web_app import create_app
@@ -454,6 +457,47 @@ class AgentGraphTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(tool.calls[1]["dry_run"], False)
         self.assertEqual(tool.calls[1]["approval_id"], "one-time-id")
 
+    async def test_repository_file_write_uses_graph_approval_gate(self):
+        tool = FakeTool("write_github_file")
+        call = {
+            "name": tool.name,
+            "args": {
+                "repo_full_name": "acme/api",
+                "path": "docs/runbook.md",
+                "content": "# Runbook\n",
+                "commit_message": "Add deployment runbook",
+            },
+            "id": "file-write-call",
+            "type": "tool_call",
+        }
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {
+                "GROQ_API_KEY": "test-key",
+                "OBSERVABILITY_LOG_PATH": os.path.join(temp_dir, "trace.jsonl"),
+            },
+        ):
+            agent = await self._make_agent(
+                tool,
+                [
+                    AIMessage(content="", tool_calls=[call]),
+                    AIMessage(content="File committed."),
+                ],
+            )
+            pending = await agent.process_request(
+                "Create docs/runbook.md in acme/api."
+            )
+            self.assertTrue(pending["pending_approval"])
+            self.assertEqual(tool.calls[0]["dry_run"], True)
+
+            completed = await agent.resume_request(
+                pending["thread_id"], approved=True
+            )
+
+        self.assertFalse(completed["pending_approval"])
+        self.assertEqual(tool.calls[1]["dry_run"], False)
+        self.assertEqual(tool.calls[1]["approval_id"], "one-time-id")
+
     async def test_rejected_write_never_commits(self):
         tool = FakeTool("create_github_issue")
         call = {
@@ -745,7 +789,232 @@ class WebAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.text, "# Evaluation report")
 
 
+class FakeRepositoryFileGitHub:
+    def __init__(self, files=None):
+        self.files = dict(files or {})
+        self.requests = []
+        self.writes = []
+
+    @staticmethod
+    def repository_path(repo_full_name, suffix=""):
+        return GitHubAPIWrapper.repository_path(repo_full_name, suffix)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        return None
+
+    async def request(self, method, path, *, params=None, json_body=None, headers=None):
+        self.requests.append((method, path, params, json_body))
+        if path == "/repos/acme/api":
+            return {"default_branch": "main"}, httpx.Headers()
+        if path == "/repos/acme/api/branches/main":
+            return {"name": "main"}, httpx.Headers()
+        if path == "/repos/acme/api/contents":
+            return (
+                [
+                    {"name": "src", "path": "src", "type": "dir"},
+                    {"name": "app.py", "path": "app.py", "type": "file"},
+                    {"name": ".env", "path": ".env", "type": "file"},
+                    {"name": "private.pem", "path": "keys/private.pem", "type": "file"},
+                ],
+                httpx.Headers(),
+            )
+        if path.startswith("/repos/acme/api/contents/"):
+            file_path = path.split("/contents/", 1)[1]
+            if method == "GET":
+                current = self.files.get(file_path)
+                if current is None:
+                    return (
+                        {
+                            "error_code": "github_http_404",
+                            "reason": "GitHub could not find this file.",
+                            "remediation_hint": "Check the path.",
+                        },
+                        httpx.Headers(),
+                    )
+                content, sha = current
+                encoded = base64.b64encode(content.encode()).decode()
+                return (
+                    {
+                        "type": "file",
+                        "encoding": "base64",
+                        "content": "\n".join(
+                            encoded[index : index + 16]
+                            for index in range(0, len(encoded), 16)
+                        ),
+                        "sha": sha,
+                        "size": len(content.encode()),
+                        "html_url": f"https://github.com/acme/api/blob/main/{file_path}",
+                    },
+                    httpx.Headers(),
+                )
+            self.writes.append(json_body)
+            content = base64.b64decode(json_body["content"]).decode()
+            self.files[file_path] = (content, "new-sha")
+            return (
+                {
+                    "content": {
+                        "html_url": f"https://github.com/acme/api/blob/main/{file_path}"
+                    },
+                    "commit": {
+                        "html_url": "https://github.com/acme/api/commit/new-sha"
+                    },
+                },
+                httpx.Headers(),
+            )
+        raise AssertionError(f"Unexpected GitHub request: {method} {path}")
+
+
 class GitHubMCPToolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_list_github_files_hides_sensitive_paths(self):
+        fake_github = FakeRepositoryFileGitHub()
+        with patch(
+            "mcpserver.mcp_github_server.GitHubAPIWrapper.from_env",
+            return_value=fake_github,
+        ):
+            result = await list_github_files("acme/api")
+
+        self.assertEqual(
+            [item["path"] for item in result["files"]],
+            ["src", "app.py"],
+        )
+        self.assertEqual(result["branch"], "main")
+        self.assertFalse(result["truncated"])
+
+    async def test_get_github_file_returns_decoded_utf8_text(self):
+        fake_github = FakeRepositoryFileGitHub(
+            {"src/settings.py": ("TIMEOUT = 30\n", "current-sha")}
+        )
+        with patch(
+            "mcpserver.mcp_github_server.GitHubAPIWrapper.from_env",
+            return_value=fake_github,
+        ):
+            result = await get_github_file("acme/api", "src/settings.py")
+
+        self.assertEqual(result["content"], "TIMEOUT = 30\n")
+        self.assertEqual(result["sha"], "current-sha")
+        self.assertEqual(result["branch"], "main")
+        self.assertEqual(fake_github.requests[-1][2], {"ref": "main"})
+
+    async def test_write_github_file_previews_and_commits_approved_update(self):
+        fake_github = FakeRepositoryFileGitHub(
+            {"src/settings.py": ("TIMEOUT = 10\n", "current-sha")}
+        )
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {"APPROVAL_DB_PATH": os.path.join(temp_dir, "approvals.sqlite3")},
+        ), patch(
+            "mcpserver.mcp_github_server.GitHubAPIWrapper.from_env",
+            return_value=fake_github,
+        ):
+            preview = await write_github_file(
+                "acme/api",
+                "src/settings.py",
+                "TIMEOUT = 30\n",
+                "Increase request timeout",
+            )
+            self.assertTrue(preview["preview"])
+            self.assertEqual(preview["operation"], "update")
+            self.assertIn("-TIMEOUT = 10", preview["diff"])
+            self.assertIn("+TIMEOUT = 30", preview["diff"])
+            self.assertEqual(fake_github.writes, [])
+
+            result = await write_github_file(
+                "acme/api",
+                "src/settings.py",
+                "TIMEOUT = 30\n",
+                "Increase request timeout",
+                dry_run=False,
+                approval_id=preview["approval_id"],
+            )
+
+        self.assertTrue(result["updated"])
+        self.assertEqual(fake_github.writes[0]["sha"], "current-sha")
+        self.assertEqual(
+            base64.b64decode(fake_github.writes[0]["content"]).decode(),
+            "TIMEOUT = 30\n",
+        )
+        self.assertEqual(result["commit_url"], "https://github.com/acme/api/commit/new-sha")
+
+    async def test_write_github_file_creates_missing_file_after_approval(self):
+        fake_github = FakeRepositoryFileGitHub()
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {"APPROVAL_DB_PATH": os.path.join(temp_dir, "approvals.sqlite3")},
+        ), patch(
+            "mcpserver.mcp_github_server.GitHubAPIWrapper.from_env",
+            return_value=fake_github,
+        ):
+            preview = await write_github_file(
+                "acme/api",
+                "docs/runbook.md",
+                "# Runbook\n",
+                "Add deployment runbook",
+            )
+            result = await write_github_file(
+                "acme/api",
+                "docs/runbook.md",
+                "# Runbook\n",
+                "Add deployment runbook",
+                dry_run=False,
+                approval_id=preview["approval_id"],
+            )
+
+        self.assertEqual(preview["operation"], "create")
+        self.assertTrue(result["created"])
+        self.assertNotIn("sha", fake_github.writes[0])
+
+    async def test_file_approval_is_invalidated_if_file_changes_after_preview(self):
+        fake_github = FakeRepositoryFileGitHub(
+            {"src/settings.py": ("TIMEOUT = 10\n", "current-sha")}
+        )
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {"APPROVAL_DB_PATH": os.path.join(temp_dir, "approvals.sqlite3")},
+        ), patch(
+            "mcpserver.mcp_github_server.GitHubAPIWrapper.from_env",
+            return_value=fake_github,
+        ):
+            preview = await write_github_file(
+                "acme/api",
+                "src/settings.py",
+                "TIMEOUT = 30\n",
+                "Increase request timeout",
+            )
+            fake_github.files["src/settings.py"] = (
+                "TIMEOUT = 20\n",
+                "changed-sha",
+            )
+            result = await write_github_file(
+                "acme/api",
+                "src/settings.py",
+                "TIMEOUT = 30\n",
+                "Increase request timeout",
+                dry_run=False,
+                approval_id=preview["approval_id"],
+            )
+
+        self.assertEqual(result["error_code"], "approval_required")
+        self.assertEqual(fake_github.writes, [])
+
+    async def test_file_tools_reject_traversal_and_credential_content(self):
+        traversal = await write_github_file(
+            "acme/api", "../src/settings.py", "VALUE = 1\n", "Unsafe path"
+        )
+        credential_path = await get_github_file("acme/api", ".env")
+        credential_content = await write_github_file(
+            "acme/api",
+            "src/settings.py",
+            "TOKEN = 'ghp_" + ("A" * 24) + "'\n",
+            "Add token",
+        )
+
+        self.assertEqual(traversal["error_code"], "invalid_file_path")
+        self.assertEqual(credential_path["error_code"], "sensitive_file_path")
+        self.assertEqual(credential_content["error_code"], "sensitive_file_content")
+
     async def test_exact_search_batches_all_visible_repositories_and_returns_snippets(self):
         class FakeGitHub:
             def __init__(self):

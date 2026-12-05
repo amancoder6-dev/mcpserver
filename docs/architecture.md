@@ -124,6 +124,8 @@ Read-only tools:
 |---|---|
 | `list_user_repositories` | Enumerate visible repositories; optionally filter by a repository name and calculate exact open-issue counts. Counts are opt-in and run with bounded concurrency. |
 | `get_repository_issues` | List a repository's issues by state and labels; excludes pull requests. |
+| `list_github_files` | List a bounded directory's file and folder metadata without reading contents; common credential paths are omitted. |
+| `get_github_file` | Read one bounded UTF-8 text file from an existing branch; common credential paths and credential-looking contents are rejected. |
 | `search_github_content` | Search exact keywords in indexed code, default-branch READMEs, and issue/PR discussions across visible repositories; returns paths, links, and available snippets. |
 | `get_recent_commits` | Return recent commit messages and metadata from one repository or a bounded set of most recently pushed visible repositories. |
 | `search_repository_discussions` | Search issue and pull-request titles, bodies, and comments directly, ordered by most recently updated. |
@@ -152,6 +154,11 @@ reserved for conceptual questions and symptoms.
 Only one discussion query executes per user request. If the model tries more
 queries with alternate keywords, the graph suppresses them and returns a concise
 answer from the original GitHub search result, including when there are no matches.
+For file edits, the agent uses `list_github_files` to discover a target path when
+needed, then reads an existing target through `get_github_file` so it can base
+changes on current contents instead of inventing a replacement. File reads and
+writes are limited to UTF-8 text files of at most 100,000 characters;
+credential paths, private keys, and common credential patterns are rejected.
 
 ### Mutation request
 
@@ -171,7 +178,13 @@ stateDiagram-v2
     Failed --> [*]
 ```
 
-- `create_github_issue` and `add_issue_labels` default to `dry_run=true`.
+- `create_github_issue`, `add_issue_labels`, and `write_github_file` default to
+  `dry_run=true`.
+- `write_github_file` creates or replaces one text file on an existing branch.
+  Its preview shows the complete diff, target branch, and commit message. The
+  approval fingerprint includes the file SHA observed at preview time; if
+  another commit changes the file before approval, the write is rejected and
+  must be previewed again.
 - Preview tokens expire after five minutes, are stored as hashes in SQLite, and
   are consumed once. The stored fingerprint binds the token to the exact action
   and arguments; changing the preview invalidates the approval.

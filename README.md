@@ -42,11 +42,12 @@ see [Architecture and workflow](docs/architecture.md) and
 |---|---|
 | Repository inventory and issue totals | Enumerates visible repositories and paginates issue lists; open counts exclude pull requests. |
 | Issue lookup | Filters issues by repository, state, and labels; removes pull-request items returned by GitHub's Issues API. |
+| Repository file changes | Reads UTF-8 text files and creates or updates one file per approved change; the complete diff is shown before a commit is written to the selected existing branch. |
 | Exact cross-repository search | Searches indexed files, default-branch READMEs, and issue/PR discussions across repositories visible to the token; returns paths, links, and available matching snippets. |
 | Recent commits | Retrieves commit messages and metadata from a named repository or the most recently pushed visible repositories, with a bounded scan. |
 | Issue/PR discussion search | Searches GitHub issue and pull-request titles, bodies, and comments directly, ordered by recent activity. |
 | Conceptual search | Retrieves README, issue, and pull-request text, chunks it, embeds it with `all-MiniLM-L6-v2`, and searches Qdrant. |
-| Issue creation and label updates | Produces a preview first; a graph checkpoint pauses until approval before the mutation is submitted. |
+| Issue creation, label updates, and file changes | Produces a preview first; a graph checkpoint pauses until approval before the mutation is submitted. File edits show the complete diff and are rejected if the file changed after preview. |
 | Evaluation and diagnostics | Runs 50 realistic prompts and reports answer quality, tool choice/execution, unwanted output, injection resistance, and edge cases. |
 | Conversation outcomes | Lets users mark assistant replies helpful or not helpful, then view or download a report with rated outcomes and unrated replies separated. |
 | Conversation history | Saves transcripts and feedback in the current browser, with options to reopen or delete individual conversations or clear all history. |
@@ -55,7 +56,8 @@ see [Architecture and workflow](docs/architecture.md) and
 
 - **Human-in-the-loop writes:** exact arguments are bound to a short-lived,
   one-use approval token. Only a token hash is stored in the local SQLite
-  approval ledger.
+  approval ledger. File changes show a complete diff and verify the original
+  file SHA again before commit.
 - **Tool allowlists:** the graph routes known read-only tools separately from
   known mutation tools; unknown tools are not executed.
 - **Input and schema validation:** bounded fields, literal enums, positive issue
@@ -104,8 +106,9 @@ Completions API (including a custom endpoint and model). API keys entered in
 the UI stay in server memory; provider rates can be entered for cost estimates.
 GitHub can be configured with
 `GITHUB_PERSONAL_ACCESS_TOKEN` or linked from the web UI with a fine-grained
-personal access token. Grant repository metadata read access and Issues
-read/write access only for repositories you want to use. UI-linked tokens stay
+personal access token. Grant repository metadata read access, Contents read/write
+for file inspection and changes, and Issues read/write for issue tools only on
+repositories you want to use. UI-linked tokens stay
 in server memory and are not written to disk; restarting the server returns to
 the `.env` token, if configured. Optional Qdrant, trace-path, approval-database,
 and estimated token-price settings are listed in [.env.example](.env.example).

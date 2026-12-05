@@ -47,15 +47,18 @@ durable multi-user conversation infrastructure.
 
 ## 3. Make writes approval-gated in code, not just in prompts
 
-**Decision:** Treat issue creation and label changes as mutations. Show a
-preview, pause the graph, and commit only after explicit approval of the exact
-action. The server validates and consumes a short-lived, one-use approval
-token; only its hash is stored in SQLite.
+**Decision:** Treat issue creation, label changes, and repository file writes
+as mutations. Show a preview, pause the graph, and commit only after explicit
+approval of the exact action. File previews include a full diff, target
+branch, and commit message. The server validates and consumes a short-lived,
+one-use approval token; only its hash is stored in SQLite.
 
 **Why:** A prompt asking the model to “be careful” is not an authorization
 boundary. Separating preview from commit means a model-generated tool call
 cannot itself authorize a GitHub change. Binding approval to the preview
-prevents approving one action and then submitting altered arguments.
+prevents approving one action and then submitting altered arguments. For file
+edits, binding the observed file SHA also prevents silently overwriting a
+concurrent update.
 
 **Alternatives considered:** Automatic writes with a system-prompt restriction
 or a generic yes/no confirmation would be simpler, but neither robustly binds

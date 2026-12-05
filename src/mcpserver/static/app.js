@@ -369,6 +369,11 @@ function createField(label, value) {
       labels.append(badge);
     }
     content.append(labels);
+  } else if (label === "Diff" || label === "New content") {
+    const diff = document.createElement("pre");
+    diff.className = "preview-code";
+    diff.textContent = String(value);
+    content.append(diff);
   } else {
     content.textContent = String(value);
   }
@@ -378,13 +383,11 @@ function createField(label, value) {
 
 function renderApproval(previews, id) {
   approvalAnchor.replaceChildren();
-  const item = previews?.[0];
-  if (!item) {
+  const items = Array.isArray(previews) ? previews : [];
+  if (!items.length) {
     showToast("The assistant paused, but no preview was returned. Check the server logs.");
     return;
   }
-  const preview = item.preview || {};
-  const isCreate = item.tool === "create_github_issue";
   const card = document.createElement("section");
   card.className = "approval-card";
   card.setAttribute("aria-label", "GitHub change approval");
@@ -397,7 +400,13 @@ function renderApproval(previews, id) {
   const titleWrap = document.createElement("div");
   const title = document.createElement("h2");
   title.className = "approval-title";
-  title.textContent = isCreate ? "Review issue before creating" : "Review label update";
+  title.textContent = items.length > 1
+    ? `Review ${items.length} GitHub changes`
+    : items[0].tool === "write_github_file"
+      ? "Review file change before committing"
+      : items[0].tool === "create_github_issue"
+        ? "Review issue before creating"
+        : "Review label update";
   const subtitle = document.createElement("p");
   subtitle.className = "approval-subtitle";
   subtitle.textContent = "Nothing changes on GitHub until you approve this preview.";
@@ -408,30 +417,56 @@ function renderApproval(previews, id) {
   heading.append(icon, titleWrap, tag);
   card.append(heading);
 
-  const fields = document.createElement("div");
-  fields.className = "preview-fields";
-  const values = isCreate
-    ? [
+  for (const [index, item] of items.entries()) {
+    const preview = item.preview || {};
+    const section = document.createElement("div");
+    section.className = "approval-change";
+    if (items.length > 1) {
+      const changeTitle = document.createElement("h3");
+      changeTitle.className = "approval-change-title";
+      changeTitle.textContent = `Change ${index + 1}: ${item.tool.replaceAll("_", " ")}`;
+      section.append(changeTitle);
+    }
+
+    let values;
+    if (item.tool === "create_github_issue") {
+      values = [
         ["Repository", preview.repository],
         ["Title", preview.title],
         ["Description", preview.body],
         ["Labels", preview.labels],
-      ]
-    : [
+      ];
+    } else if (item.tool === "write_github_file") {
+      values = [
+        ["Repository", preview.repository],
+        ["File", preview.path],
+        ["Operation", preview.operation],
+        ["Branch", preview.branch],
+        ["Commit message", preview.commit_message],
+        ["Diff", preview.diff],
+        ["New content", preview.content],
+      ];
+    } else {
+      values = [
         ["Repository", preview.repository],
         ["Issue #", preview.issue_number],
         ["Current labels", preview.current_labels],
         ["Add labels", preview.labels_to_add],
       ];
-  for (const [label, value] of values) {
-    const field = createField(label, value);
-    if (field) fields.append(field);
+    }
+    const fields = document.createElement("div");
+    fields.className = "preview-fields";
+    for (const [label, value] of values) {
+      const field = createField(label, value);
+      if (field) fields.append(field);
+    }
+    section.append(fields);
+    card.append(section);
   }
-  card.append(fields);
 
   const note = document.createElement("div");
   note.className = "approval-note";
-  note.innerHTML = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.2"/><path d="M8 7.2v3.4m0-5.3v.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg><span>Review the repository and every field carefully. Approval authorizes only this preview.</span>';
+  note.innerHTML = '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.2"/><path d="M8 7.2v3.4m0-5.3v.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg><span>Review every repository, field, and file diff. Approval applies only the changes shown above.</span>';
   card.append(note);
 
   const actions = document.createElement("div");
@@ -444,7 +479,13 @@ function renderApproval(previews, id) {
   const approve = document.createElement("button");
   approve.type = "button";
   approve.className = "button-approve";
-  approve.textContent = isCreate ? "Approve & create issue" : "Approve label update";
+  approve.textContent = items.length > 1
+    ? "Approve all changes"
+    : items[0].tool === "write_github_file"
+      ? "Approve & commit file"
+      : items[0].tool === "create_github_issue"
+        ? "Approve & create issue"
+        : "Approve label update";
   approve.addEventListener("click", () => submitApproval(id, true, card));
   actions.append(reject, approve);
   card.append(actions);

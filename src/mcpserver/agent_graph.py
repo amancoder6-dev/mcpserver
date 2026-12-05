@@ -34,13 +34,17 @@ READ_ONLY_TOOLS = frozenset(
     {
         "list_user_repositories",
         "get_repository_issues",
+        "list_github_files",
+        "get_github_file",
         "search_github_content",
         "get_recent_commits",
         "search_repository_discussions",
         "semantic_search_github_context",
     }
 )
-MUTATING_TOOLS = frozenset({"create_github_issue", "add_issue_labels"})
+MUTATING_TOOLS = frozenset(
+    {"create_github_issue", "add_issue_labels", "write_github_file"}
+)
 MAX_AGENT_GRAPH_STEPS = 16
 AGENT_REQUEST_TIMEOUT_SECONDS = 120
 TOOL_EXECUTION_TIMEOUT_SECONDS = 45

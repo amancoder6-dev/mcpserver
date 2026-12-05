@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import difflib
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import time
 from contextlib import closing
-from typing import Annotated, Any, Literal
 from pathlib import Path
+from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
@@ -27,19 +30,32 @@ READ_ONLY_TOOLS = frozenset(
     {
         "list_user_repositories",
         "get_repository_issues",
+        "list_github_files",
+        "get_github_file",
         "search_github_content",
         "get_recent_commits",
         "search_repository_discussions",
         "semantic_search_github_context",
     }
 )
-MUTATING_TOOLS = frozenset({"create_github_issue", "add_issue_labels"})
+MUTATING_TOOLS = frozenset(
+    {"create_github_issue", "add_issue_labels", "write_github_file"}
+)
 APPROVAL_TTL_SECONDS = 300
+MAX_GITHUB_FILE_CHARS = 100_000
+MAX_GITHUB_FILE_BYTES = 150_000
 Visibility = Literal["all", "public", "private"]
 IssueState = Literal["open", "closed", "all"]
 SearchScope = Literal["all", "code", "discussions"]
 SEARCH_REPOSITORY_BATCH_SIZE = 6
 TEXT_MATCH_ACCEPT = "application/vnd.github.text-match+json"
+_REPOSITORY_SECRET_PATTERN = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"gsk_[A-Za-z0-9]{20,})\b|"
+    r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|"
+    r"\bBearer\s+[A-Za-z0-9._~-]{20,}",
+    re.IGNORECASE,
+)
 
 
 def _error(
@@ -54,6 +70,163 @@ def _error(
 
 def _is_error(value: Any) -> bool:
     return isinstance(value, dict) and "error_code" in value
+
+
+def _is_sensitive_repository_path(path: str) -> bool:
+    safe_env_examples = {".env.example", ".env.sample", ".env.template"}
+    sensitive_names = {
+        ".env",
+        "id_rsa",
+        "id_ed25519",
+        "credentials.json",
+        "service-account.json",
+    }
+    sensitive_extensions = {".pem", ".key", ".p12", ".pfx", ".jks"}
+    return any(
+        component.casefold() == "secrets"
+        or component.casefold() in sensitive_names
+        or (
+            component.casefold().startswith(".env")
+            and component.casefold() not in safe_env_examples
+        )
+        or Path(component.casefold()).suffix in sensitive_extensions
+        for component in path.split("/")
+    )
+
+
+def _validate_repository_file_path(path: str) -> str | dict[str, str]:
+    normalized = path.strip()
+    parts = normalized.split("/")
+    if (
+        not normalized
+        or len(normalized) > 1024
+        or normalized.startswith("/")
+        or re.match(r"^[A-Za-z]:", normalized)
+        or "\\" in normalized
+        or "\x00" in normalized
+        or any(part in {"", ".", ".."} for part in parts)
+        or any(part.casefold() == ".git" for part in parts)
+    ):
+        return _error(
+            "invalid_file_path",
+            "File path must be a repository-relative path without traversal segments.",
+            "Use a path such as src/app.py; do not include '..', an absolute path, or .git.",
+        )
+    if _is_sensitive_repository_path(normalized):
+        return _error(
+            "sensitive_file_path",
+            "This assistant will not read or write a path commonly used for credentials.",
+            "Keep secrets out of the repository; use an environment variable or an approved secret manager.",
+        )
+    return normalized
+
+
+def _repository_contents_path(
+    github: GitHubAPIWrapper, repo_full_name: str, file_path: str
+) -> str:
+    return (
+        github.repository_path(repo_full_name)
+        + "/contents/"
+        + quote(file_path, safe="/")
+    )
+
+
+async def _resolve_repository_branch(
+    github: GitHubAPIWrapper, repo_full_name: str, branch: str | None
+) -> tuple[str | None, dict[str, Any] | None]:
+    repository, _ = await github.request(
+        "GET", github.repository_path(repo_full_name)
+    )
+    if _is_error(repository):
+        return None, repository
+    if not isinstance(repository, dict):
+        return None, _error(
+            "invalid_github_response",
+            "GitHub returned malformed repository metadata.",
+            "Retry the request; if it persists, check GitHub API status.",
+        )
+    default_branch = repository.get("default_branch")
+    branch_name = branch.strip() if branch is not None else default_branch
+    if not isinstance(branch_name, str) or not branch_name:
+        return None, _error(
+            "invalid_github_response",
+            "GitHub did not return a default branch for this repository.",
+            "Specify an existing branch name and retry.",
+        )
+    if len(branch_name) > 255:
+        return None, _error(
+            "invalid_branch",
+            "Branch name exceeds 255 characters.",
+            "Use an existing branch name of 255 characters or fewer.",
+        )
+    branch_result, _ = await github.request(
+        "GET",
+        github.repository_path(
+            repo_full_name, f"branches/{quote(branch_name, safe='')}"
+        ),
+    )
+    if _is_error(branch_result):
+        return None, branch_result
+    if not isinstance(branch_result, dict) or branch_result.get("name") != branch_name:
+        return None, _error(
+            "invalid_github_response",
+            "GitHub did not confirm the requested branch.",
+            "Provide the exact name of an existing branch and retry.",
+        )
+    return branch_name, None
+
+
+def _decode_repository_file(
+    payload: Any,
+    repo_full_name: str,
+    file_path: str,
+    branch: str,
+) -> dict[str, Any]:
+    if not isinstance(payload, dict) or payload.get("type") != "file":
+        return _error(
+            "unsupported_repository_path",
+            "The requested path is not a regular GitHub file.",
+            "Use the path of a text file, not a directory, symlink, or submodule.",
+        )
+    encoded_content = payload.get("content")
+    if payload.get("encoding") != "base64" or not isinstance(encoded_content, str):
+        return _error(
+            "unsupported_file_encoding",
+            "GitHub did not return this file as base64 text.",
+            "Use a smaller UTF-8 text file; binary and oversized files are not supported.",
+        )
+    try:
+        raw_content = base64.b64decode(
+            "".join(encoded_content.split()), validate=True
+        )
+        content = raw_content.decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return _error(
+            "unsupported_file_encoding",
+            "The requested file is not valid UTF-8 text.",
+            "Use a UTF-8 text file; binary files are not supported.",
+        )
+    if len(raw_content) > MAX_GITHUB_FILE_BYTES or len(content) > MAX_GITHUB_FILE_CHARS:
+        return _error(
+            "file_too_large",
+            f"File exceeds the {MAX_GITHUB_FILE_CHARS:,}-character editing limit.",
+            "Use a smaller file or make the change through a dedicated patch workflow.",
+        )
+    if _REPOSITORY_SECRET_PATTERN.search(content):
+        return _error(
+            "sensitive_file_content",
+            "The file appears to contain a credential or private key and was not returned.",
+            "Remove committed secrets and use environment variables or a secret manager.",
+        )
+    return {
+        "repository": repo_full_name,
+        "path": file_path,
+        "branch": branch,
+        "sha": payload.get("sha"),
+        "content": content,
+        "html_url": payload.get("html_url"),
+        "size": len(raw_content),
+    }
 
 
 async def _resolve_repository_name(
@@ -113,11 +286,12 @@ async def _resolve_repository_name(
 
 
 def _approval_fingerprint(action: str, arguments: dict[str, Any]) -> str:
-    return json.dumps(
+    serialized = json.dumps(
         {"action": action, "arguments": arguments},
         sort_keys=True,
         separators=(",", ":"),
     )
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
 def _approval_database() -> Path:
@@ -1093,6 +1267,150 @@ async def semantic_search_github_context(
 
 
 @mcp.tool()
+async def list_github_files(
+    repo_full_name: Annotated[
+        str, Field(description="Exact visible GitHub repository slug: owner/repository.")
+    ],
+    path: Annotated[
+        str | None,
+        Field(
+            max_length=1024,
+            description="Optional repository-relative directory; omit to list the repository root.",
+        ),
+    ] = None,
+    branch: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            max_length=255,
+            description="Optional existing branch; defaults to the repository's default branch.",
+        ),
+    ] = None,
+) -> dict[str, Any]:
+    """List a bounded directory of file and folder names without reading contents.
+
+    USE THIS WHEN a user asks to change repository files but has not named the target
+    path, or asks to inspect the directory structure. Use get_github_file to read a
+    selected text file. DO NOT USE THIS WHEN a cross-repository search is requested.
+    Credential paths are omitted from the listing.
+    """
+    valid_slug = validate_repository_slug(repo_full_name)
+    if isinstance(valid_slug, dict):
+        return valid_slug
+    directory = ""
+    if path is not None:
+        valid_path = _validate_repository_file_path(path)
+        if isinstance(valid_path, dict):
+            return valid_path
+        directory = valid_path
+
+    async with GitHubAPIWrapper.from_env() as github:
+        branch_name, error = await _resolve_repository_branch(
+            github, valid_slug, branch
+        )
+        if error:
+            return error
+        if branch_name is None:
+            return _error(
+                "invalid_branch",
+                "The repository branch could not be resolved.",
+                "Specify an existing branch name and retry.",
+            )
+        contents_path = github.repository_path(valid_slug, "contents")
+        if directory:
+            contents_path += "/" + quote(directory, safe="/")
+        payload, _ = await github.request(
+            "GET", contents_path, params={"ref": branch_name}
+        )
+    if _is_error(payload):
+        return payload
+    if not isinstance(payload, list):
+        return _error(
+            "not_a_directory",
+            "GitHub did not return a directory listing for the requested path.",
+            "Choose a directory from list_github_files or read a file with get_github_file.",
+        )
+    files = [
+        {
+            "name": item.get("name"),
+            "path": item.get("path"),
+            "type": item.get("type"),
+            "size": item.get("size"),
+            "html_url": item.get("html_url"),
+        }
+        for item in payload
+        if isinstance(item, dict)
+        and isinstance(item.get("path"), str)
+        and not _is_sensitive_repository_path(item["path"])
+    ]
+    return {
+        "repository": valid_slug,
+        "branch": branch_name,
+        "directory": directory or ".",
+        "files": files[:200],
+        "returned": min(len(files), 200),
+        "truncated": len(files) > 200,
+    }
+
+
+@mcp.tool()
+async def get_github_file(
+    repo_full_name: Annotated[
+        str, Field(description="Exact visible GitHub repository slug: owner/repository.")
+    ],
+    path: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=1024,
+            description="Repository-relative path to one UTF-8 text file.",
+        ),
+    ],
+    branch: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            max_length=255,
+            description="Optional existing branch; defaults to the repository's default branch.",
+        ),
+    ] = None,
+) -> dict[str, Any]:
+    """Read one bounded UTF-8 text file from a visible GitHub repository.
+
+    USE THIS WHEN a user asks to inspect a specific file or before preparing an edit.
+    DO NOT USE THIS WHEN the user asks to search for a term across files; use
+    search_github_content for discovery, then read the selected path.
+    Credential paths, binary files, and files over the editing limit are not returned.
+    """
+    valid_slug = validate_repository_slug(repo_full_name)
+    if isinstance(valid_slug, dict):
+        return valid_slug
+    valid_path = _validate_repository_file_path(path)
+    if isinstance(valid_path, dict):
+        return valid_path
+    async with GitHubAPIWrapper.from_env() as github:
+        branch_name, error = await _resolve_repository_branch(
+            github, valid_slug, branch
+        )
+        if error:
+            return error
+        if branch_name is None:
+            return _error(
+                "invalid_branch",
+                "The repository branch could not be resolved.",
+                "Specify an existing branch name and retry.",
+            )
+        payload, _ = await github.request(
+            "GET",
+            _repository_contents_path(github, valid_slug, valid_path),
+            params={"ref": branch_name},
+        )
+    if _is_error(payload):
+        return payload
+    return _decode_repository_file(payload, valid_slug, valid_path, branch_name)
+
+
+@mcp.tool()
 async def create_github_issue(
     repo_full_name: Annotated[
         str, Field(description="Exact GitHub repository slug in owner/repository form.")
@@ -1254,6 +1572,217 @@ async def add_issue_labels(
             "POST", issue_path + "/labels", json_body={"labels": labels}
         )
     return result if _is_error(result) else {"updated": True, "labels": result}
+
+
+@mcp.tool()
+async def write_github_file(
+    repo_full_name: Annotated[
+        str, Field(description="Exact visible GitHub repository slug: owner/repository.")
+    ],
+    path: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=1024,
+            description="Repository-relative path of the text file to create or replace.",
+        ),
+    ],
+    content: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=MAX_GITHUB_FILE_CHARS,
+            description="Complete UTF-8 text that should be in the file after the change.",
+        ),
+    ],
+    commit_message: Annotated[
+        str, Field(min_length=1, max_length=200, description="Git commit message.")
+    ],
+    branch: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            max_length=255,
+            description="Optional existing branch; defaults to the repository's default branch.",
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description=(
+                "Keep true to preview the complete diff. Set false only after the user "
+                "explicitly approves that exact preview and provide its approval_id."
+            )
+        ),
+    ] = True,
+    approval_id: Annotated[
+        str | None,
+        Field(description="One-time approval_id returned by the exact file preview."),
+    ] = None,
+) -> dict[str, Any]:
+    """Create or replace one UTF-8 text file after explicit preview approval.
+
+    USE THIS WHEN the user explicitly asks to add or edit a file in a known repository.
+    For edits, read the current file first with get_github_file and submit its complete
+    updated contents. DO NOT USE THIS WHEN the user asks only for a patch suggestion,
+    explanation, or local-workspace edit. One call changes one file.
+    A preview is non-mutating; commit requires explicit approval and its one-use token.
+    """
+    valid_slug = validate_repository_slug(repo_full_name)
+    if isinstance(valid_slug, dict):
+        return valid_slug
+    valid_path = _validate_repository_file_path(path)
+    if isinstance(valid_path, dict):
+        return valid_path
+    if not content.strip():
+        return _error(
+            "empty_file_content",
+            "File content cannot be blank.",
+            "Provide the complete nonblank UTF-8 file contents.",
+        )
+    try:
+        encoded_file_content = content.encode("utf-8")
+    except UnicodeEncodeError:
+        return _error(
+            "invalid_file_encoding",
+            "File content must be valid UTF-8 text.",
+            "Replace invalid Unicode surrogates and retry.",
+        )
+    if len(encoded_file_content) > MAX_GITHUB_FILE_BYTES:
+        return _error(
+            "file_too_large",
+            f"File exceeds the {MAX_GITHUB_FILE_CHARS:,}-character editing limit.",
+            "Use a smaller file or make the change through a dedicated patch workflow.",
+        )
+    if _REPOSITORY_SECRET_PATTERN.search(content):
+        return _error(
+            "sensitive_file_content",
+            "The proposed content appears to contain a credential or private key.",
+            "Keep secrets out of the repository; use an environment variable or an approved secret manager.",
+        )
+    if not commit_message.strip():
+        return _error(
+            "invalid_commit_message",
+            "Commit message cannot be blank.",
+            "Provide a concise commit message describing the file change.",
+        )
+
+    async with GitHubAPIWrapper.from_env() as github:
+        branch_name, error = await _resolve_repository_branch(
+            github, valid_slug, branch
+        )
+        if error:
+            return error
+        if branch_name is None:
+            return _error(
+                "invalid_branch",
+                "The repository branch could not be resolved.",
+                "Specify an existing branch name and retry.",
+            )
+        file_path = _repository_contents_path(github, valid_slug, valid_path)
+        current_payload, _ = await github.request(
+            "GET", file_path, params={"ref": branch_name}
+        )
+        current_file: dict[str, Any] | None = None
+        if _is_error(current_payload):
+            if current_payload["error_code"] != "github_http_404":
+                return current_payload
+        else:
+            current_file = _decode_repository_file(
+                current_payload, valid_slug, valid_path, branch_name
+            )
+            if _is_error(current_file):
+                return current_file
+            if not isinstance(current_file.get("sha"), str):
+                return _error(
+                    "invalid_github_response",
+                    "GitHub did not return the file's current SHA.",
+                    "Retry the request; if it persists, check GitHub API status.",
+                )
+
+        old_content = current_file["content"] if current_file else ""
+        if current_file and old_content == content:
+            return _error(
+                "no_file_changes",
+                "The proposed content is identical to the current file.",
+                "Make a meaningful change or ask for an explanation instead.",
+            )
+        bound_arguments = {
+            "repo_full_name": valid_slug,
+            "path": valid_path,
+            "content": content,
+            "commit_message": commit_message,
+            "branch": branch_name,
+            "expected_sha": current_file.get("sha") if current_file else None,
+        }
+        if dry_run:
+            diff = "\n".join(
+                difflib.unified_diff(
+                    old_content.splitlines(),
+                    content.splitlines(),
+                    fromfile=f"a/{valid_path}" if current_file else "/dev/null",
+                    tofile=f"b/{valid_path}",
+                    n=max(
+                        len(old_content.splitlines()),
+                        len(content.splitlines()),
+                    ),
+                    lineterm="",
+                )
+            )
+            token = await _create_approval("write_github_file", bound_arguments)
+            return {
+                "preview": True,
+                "operation": "update" if current_file else "create",
+                "repository": valid_slug,
+                "path": valid_path,
+                "branch": branch_name,
+                "commit_message": commit_message,
+                "diff": diff,
+                "content": content,
+                "approval_id": token,
+                "expires_in_seconds": APPROVAL_TTL_SECONDS,
+                "requires_explicit_user_approval": True,
+            }
+
+        if not await _consume_approval(
+            approval_id, "write_github_file", bound_arguments
+        ):
+            return _error(
+                "approval_required",
+                "No valid, matching, unexpired file-change approval was provided.",
+                "Show the user a fresh complete diff and continue only after explicit approval.",
+            )
+        request_body: dict[str, Any] = {
+            "message": commit_message,
+            "content": base64.b64encode(encoded_file_content).decode("ascii"),
+            "branch": branch_name,
+        }
+        if current_file:
+            request_body["sha"] = current_file["sha"]
+        result, _ = await github.request(
+            "PUT", file_path, json_body=request_body
+        )
+    if _is_error(result):
+        return result
+    if not isinstance(result, dict):
+        return _error(
+            "invalid_github_response",
+            "GitHub returned malformed file-commit details.",
+            "Check the repository and branch, then retry.",
+        )
+    commit = result.get("commit")
+    file = result.get("content")
+    commit = commit if isinstance(commit, dict) else {}
+    file = file if isinstance(file, dict) else {}
+    return {
+        "created": current_file is None,
+        "updated": current_file is not None,
+        "repository": valid_slug,
+        "path": valid_path,
+        "branch": branch_name,
+        "html_url": file.get("html_url"),
+        "commit_url": commit.get("html_url"),
+    }
 
 
 def main() -> None:

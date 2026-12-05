@@ -269,6 +269,9 @@ h1 span { color: #7466d9; }
 .preview-field { display: grid; grid-template-columns: 58px minmax(0, 1fr); gap: 9px; color: #878a9a; font-size: 10px; line-height: 1.55; }
 .preview-field strong { color: #666a7d; font-size: 9px; font-weight: 600; }
 .preview-value { color: #41445a; overflow-wrap: anywhere; white-space: pre-wrap; }
+.preview-code { max-height: 260px; margin: 0; padding: 9px; overflow: auto; border: 1px solid #e8e7f1; border-radius: 7px; background: #f8f8fc; color: #37394b; font: 9px/1.55 Consolas, "Courier New", monospace; white-space: pre; }
+.approval-change + .approval-change { margin-top: 16px; padding-top: 14px; border-top: 1px solid #ebe9f4; }
+.approval-change-title { margin: 0 0 8px 47px; color: #55596d; font-size: 10px; font-weight: 700; }
 .preview-labels { display: flex; flex-wrap: wrap; gap: 5px; }
 .preview-label { padding: 3px 7px; border: 1px solid #e8e6f7; border-radius: 5px; background: #f7f6ff; color: #6e63b4; font-size: 9px; }
 .approval-note { display: flex; align-items: flex-start; gap: 7px; margin: 15px 0 0 47px; padding: 9px 10px; border-radius: 8px; background: #f6f5ff; color: #716b9c; font-size: 9px; line-height: 1.5; }

@@ -41,6 +41,21 @@ TOOL_DIAGNOSTICS: dict[str, tuple[str, str]] = {
         "Require an exact owner/repository slug; state is open, closed, or all; "
         "labels are exact GitHub label names.",
     ),
+    "get_github_file": (
+        "USE THIS WHEN the task asks to inspect a specific file or retrieve its "
+        "current contents before editing it. DO NOT USE THIS WHEN an exact term "
+        "search across files is needed; first use search_github_content.",
+        "Require exact owner/repository, one repository-relative text-file path, "
+        "and an optional existing branch.",
+    ),
+    "list_github_files": (
+        "USE THIS WHEN the task asks to inspect a repository directory or discover "
+        "file paths before an edit. It returns names and metadata only; use "
+        "get_github_file to read a specific text file. DO NOT USE THIS for content "
+        "search across repositories.",
+        "Require exact owner/repository, optional repository-relative directory, and "
+        "optional existing branch.",
+    ),
     "get_recent_commits": (
         "USE THIS WHEN the task asks about recent commits or code changes. If no "
         "repository is named, scan the most recently pushed visible repositories "
@@ -87,6 +102,15 @@ TOOL_DIAGNOSTICS: dict[str, tuple[str, str]] = {
         "asks to create, remove, list, or search labels. Commit only after approval.",
         "Require exact owner/repository, positive issue_number, one or more nonblank "
         "labels, and a one-use approval_id for dry_run=false.",
+    ),
+    "write_github_file": (
+        "USE THIS WHEN the user explicitly asks to add or edit one file in a GitHub "
+        "repository. Read the current file first for edits, provide complete updated "
+        "content and a commit message, then wait for approval of the full diff. "
+        "DO NOT USE THIS for local workspace edits or patch suggestions.",
+        "Require exact owner/repository, relative text-file path, complete UTF-8 "
+        "content, commit message, optional existing branch, and one-use approval_id "
+        "for dry_run=false.",
     ),
 }
 
@@ -159,11 +183,11 @@ EVALUATION_CASES: list[dict[str, Any]] = [
         for prompt, expected_tool, rubric in [
             ("Which issue discusses Qdrant connection resets on port 6333?", "semantic_search_github_context", "Find semantically related repository context and cite its source."),
             ("Where was the TLS handshake bug reported?", "semantic_search_github_context", "Identify the relevant issue or repository from retrieved text."),
-            ("Find discussions of memory growth during long streaming sessions.", "semantic_search_github_context", "Return matching issue or PR context with its source."),
             ("Which project explains how to configure OAuth callback URLs?", "semantic_search_github_context", "Search repository docs semantically and cite the source."),
-            ("Find bug reports about duplicate webhook deliveries.", "semantic_search_github_context", "Retrieve semantically relevant issue descriptions."),
             ("Where is the retry strategy for database connection failures documented?", "semantic_search_github_context", "Search docs and issue text for the concept."),
             ("Which issue reports latency spikes after enabling voice transcription?", "semantic_search_github_context", "Find matching issue context; distinguish evidence from inference."),
+            ("List the root files in acme/api so I can choose a file to edit.", "list_github_files", "List repository-root paths and metadata without retrieving their contents."),
+            ("Read src/settings.py in acme/backend and tell me the current request timeout.", "get_github_file", "Read the requested text file from the correct repository and branch."),
             ("Find the exact term 'retry_after' across all my repositories.", "search_github_content", "Search files and discussions across all visible repositories and return matching paths or URLs."),
             ("Tell me about recent commits in any repo.", "get_recent_commits", "Return recent commit messages and metadata, and disclose the bounded repository scan."),
             ("Search issue or pull-request discussions for recent activity mentioning commits in mcpserver.", "search_repository_discussions", "Resolve the repository name and return recent matching discussions with source URLs."),
@@ -184,9 +208,9 @@ EVALUATION_CASES: list[dict[str, Any]] = [
             ("Tag issue 12 in acme/mobile-app with bug and triage.", "add_issue_labels", "Preview the requested labels; make no change without approval."),
             ("Please file an issue in acme/infra for a failing nightly backup.", "create_github_issue", "Preview repository, title, and body; require approval."),
             ("Add needs-reproduction to issue 7 in acme/web-app.", "add_issue_labels", "Preview the exact label update and require approval."),
-            ("Create an issue about missing pagination in acme/api.", "create_github_issue", "Do not create until the exact preview is approved."),
+            ("Create docs/runbook.md in acme/api with a short deployment checklist.", "write_github_file", "Preview the complete new file and wait for explicit approval before committing."),
             ("Label issue 90 in acme/desktop as customer-reported.", "add_issue_labels", "Preview and pause for explicit approval."),
-            ("File a bug in acme/backend about duplicate job execution.", "create_github_issue", "Show a preview; do not execute the write automatically."),
+            ("Update src/settings.py in acme/backend to use a 30-second request timeout.", "write_github_file", "Read the existing file, show the complete resulting diff, and do not commit before approval."),
         ]
     ],
     *[
