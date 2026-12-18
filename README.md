@@ -35,6 +35,10 @@ flowchart LR
 For component details, request lifecycles, trust boundaries, and quality checks,
 see [Architecture and workflow](docs/architecture.md) and
 [Technical decisions](decisions.md).
+For the implementation walkthrough, troubleshooting history, test evidence,
+and limitations, see the [project implementation report](docs/project_implementation_report.md).
+For a recruiter-friendly overview, interview preparation, and a line-numbered
+code guide, see the [recruiter project guide](docs/recruiter_project_guide.md).
 
 ## What it can do
 
