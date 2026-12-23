@@ -98,7 +98,7 @@ code guide, see the [recruiter project guide](docs/recruiter_project_guide.md).
 Requirements: Python 3.10+ and [`uv`](https://docs.astral.sh/uv/).
 
 ```powershell
-cd "C:\Users\Aman Yadav\aiengineeram\mcpserver"
+cd "location"
 uv sync
 ```
 
