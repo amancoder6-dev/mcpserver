@@ -240,7 +240,7 @@ benchmark passed.
 From the project directory:
 
 ```powershell
-cd "C:\Users\Aman Yadav\aiengineeram\mcpserver"
+cd "location"
 uv sync
 uv run python -m unittest discover -s tests
 ```
