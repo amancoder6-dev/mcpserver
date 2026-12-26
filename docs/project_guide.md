@@ -1,9 +1,10 @@
-# GitHub MCP Assistant — Recruiter and Interview Guide
+<!-- # GitHub MCP Assistant — Recruiter and Interview Guide -->
+# GitHub MCP Assistant — Project Guide
 
-**Reviewed:** 18 December 2026  
+<!-- **Reviewed:** 18 December 2026  
 **Code revision:** `35a8f77` (`main`, matching `origin/main` when reviewed)  
 **Audience:** Recruiters, interviewers, and engineers who want a clear end-to-end
-explanation of the project.
+explanation of the project. -->
 
 > **Scope note:** This guide describes the project at the revision above. The
 > line-numbered appendix refers to that source version. It explains each
