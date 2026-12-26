@@ -289,7 +289,7 @@ may change results.
 There is no current GitHub Actions workflow enforcing the benchmark as a CI
 quality gate. The evaluation can be run locally or through the web UI.
 
-## 9. Run and explain it in an interview
+<!-- ## 9. Run and explain it in an interview
 
 ### Local setup
 
@@ -803,9 +803,9 @@ source files in `src/mcpserver/` and `tests/`.
   `docs/project_implementation_report.md`:** User setup, design choices,
   architecture, and project history. They are documentation rather than
   executable code.
-- **`src/mcpserver/static/favicon.svg`:** Visual asset, not application logic.
+- **`src/mcpserver/static/favicon.svg`:** Visual asset, not application logic. -->
 
-## 11. Final perspective
+## 9. Final perspective
 
 The central engineering idea is to avoid using an LLM as an all-powerful
 executor. The model interprets and proposes; the graph decides what may run; the
