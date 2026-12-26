@@ -37,8 +37,7 @@ see [Architecture and workflow](docs/architecture.md) and
 [Technical decisions](decisions.md).
 For the implementation walkthrough, troubleshooting history, test evidence,
 and limitations, see the [project implementation report](docs/project_implementation_report.md).
-For a recruiter-friendly overview, interview preparation, and a line-numbered
-code guide, see the [recruiter project guide](docs/recruiter_project_guide.md).
+For an end-to-end guide, see the [project guide](docs/project_guide.md).
 
 ## What it can do
 
